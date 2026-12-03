@@ -1,0 +1,106 @@
+"""Stremio-compatible /stream endpoints with configurable single-best resolution selection."""
+
+from __future__ import annotations
+
+from typing import Any
+
+from fastapi import APIRouter, HTTPException, Request
+
+from api.meta import parse_numeric_id
+from database.episodes import EpisodeRepository
+from database.movies import MovieRepository
+from database.series import SeriesRepository
+from database.streams import StreamRepository
+from models.stream import RESOLUTION_DISPLAY_LABELS, MediaType, Stream
+from utils.helpers import parse_magnet_dn, parse_magnet_infohash, parse_magnet_trackers
+
+router = APIRouter(tags=["stream"])
+
+
+def _select_addon_streams(
+    streams: list[Stream],
+    preferred_resolutions: tuple[str, ...],
+    max_streams: int,
+) -> list[Stream]:
+    """Filter and prioritize streams according to addon configuration (default: 1080p else 720p)."""
+    rank = {res: idx for idx, res in enumerate(preferred_resolutions)}
+    eligible = [s for s in streams if s.resolution.value in rank]
+    eligible.sort(key=lambda s: rank[s.resolution.value])
+    if max_streams > 0:
+        return eligible[:max_streams]
+    return eligible
+
+
+def _stream_to_stremio(stream: Stream) -> dict[str, Any]:
+    """Convert internal Stream record to Stremio/Nuvio stream response object."""
+    res_label = RESOLUTION_DISPLAY_LABELS.get(stream.resolution.value, stream.resolution.value)
+    info_hash = parse_magnet_infohash(stream.magnet)
+    filename = parse_magnet_dn(stream.magnet)
+    summary_parts = [stream.resolution.value, stream.codec.value]
+    if stream.seeders > 0:
+        summary_parts.append(f"👤 {stream.seeders}")
+    title_lines = [" | ".join(summary_parts)]
+    if filename:
+        title_lines.append(filename)
+
+    payload: dict[str, Any] = {
+        "name": f"TeluguCatalog\n{res_label}",
+        "title": "\n".join(title_lines),
+        "behaviorHints": {"bingeGroup": f"telugu-{stream.resolution.value}-{stream.codec.value}"},
+    }
+    if info_hash:
+        payload["infoHash"] = info_hash
+        sources = parse_magnet_trackers(stream.magnet)
+        sources.append(f"dht:{info_hash}")
+        payload["sources"] = sources
+    else:
+        payload["externalUrl"] = stream.magnet
+    return payload
+
+
+@router.get("/stream/{media_type}/{item_id}.json")
+def get_streams(media_type: str, item_id: str, request: Request) -> dict[str, Any]:
+    """Return prioritized stream(s) — default single best (1080p if present, else 720p)."""
+    db_manager = request.app.state.db_manager
+    settings = request.app.state.settings
+    preferred = getattr(settings, "addon_preferred_resolutions", ("1080p", "720p"))
+    max_streams = getattr(settings, "addon_max_streams", 1)
+    stream_repo = StreamRepository(db_manager)
+
+    if media_type == "movie":
+        movie_id = parse_numeric_id(item_id)
+        movie = MovieRepository(db_manager).get_by_id(movie_id)
+        if movie is None:
+            raise HTTPException(status_code=404, detail=f"Movie not found: {item_id}")
+        raw_streams = stream_repo.list_for_media(MediaType.MOVIE, movie.id)
+        chosen = _select_addon_streams(raw_streams, preferred, max_streams)
+        return {"streams": [_stream_to_stremio(s) for s in chosen]}
+
+    if media_type == "series":
+        parts = item_id.split(":")
+        series_id = parse_numeric_id(parts[0])
+        series = SeriesRepository(db_manager).get_by_id(series_id)
+        if series is None:
+            raise HTTPException(status_code=404, detail=f"Series not found: {item_id}")
+
+        if len(parts) == 3:
+            try:
+                season = int(parts[1])
+                episode_num = int(parts[2])
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail=f"Invalid episode key: {item_id}") from exc
+
+            episode = EpisodeRepository(db_manager).get_by_series_season_episode(
+                series.id, season, episode_num
+            )
+            if episode is None:
+                return {"streams": []}
+            raw_streams = stream_repo.list_for_media(MediaType.EPISODE, episode.id)
+            chosen = _select_addon_streams(raw_streams, preferred, max_streams)
+            return {"streams": [_stream_to_stremio(s) for s in chosen]}
+
+        raw_streams = stream_repo.list_for_media(MediaType.SERIES, series.id)
+        chosen = _select_addon_streams(raw_streams, preferred, max_streams)
+        return {"streams": [_stream_to_stremio(s) for s in chosen]}
+
+    raise HTTPException(status_code=404, detail=f"Unsupported media type: {media_type}")

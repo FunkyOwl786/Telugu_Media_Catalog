@@ -1,0 +1,410 @@
+"""Tests for FastAPI Stremio endpoints, unified catalog views, TMDB/TVDB enrichment, and overlays."""
+
+from pathlib import Path
+from unittest.mock import MagicMock
+
+from fastapi.testclient import TestClient
+
+from api.app import create_app
+from config import Settings
+from database.db import DatabaseManager
+from database.episodes import EpisodeRepository
+from database.movies import MovieRepository
+from database.series import SeriesRepository
+from database.streams import StreamRepository
+from metadata.matcher import MetadataMatcher
+from metadata.tmdb import TmdbClient
+from metadata.tvdb import TvdbClient
+from models.episode import EpisodeCreate
+from models.movie import MediaStatus, MovieCreate
+from models.series import SeriesCreate
+from models.stream import Codec, MediaType, Resolution, StreamCreate
+from reports.dashboard import CatalogView, render_dashboard
+
+
+def _seed_sample_db(db_path: Path) -> DatabaseManager:
+    db = DatabaseManager(db_path)
+    movies = MovieRepository(db)
+    series_repo = SeriesRepository(db)
+    episodes_repo = EpisodeRepository(db)
+    streams = StreamRepository(db)
+
+    movie1, _ = movies.upsert(
+        MovieCreate(
+            title="Lucky Baskhar",
+            year=2024,
+            status=MediaStatus.RELEASED,
+            genres="Thriller, Crime, Drama",
+            streaming_provider="Netflix",
+            tmdb_rating=8.4,
+            tmdb_votes=520,
+            tvdb_score=450.0,
+            popularity=62.5,
+            trending_rank=2,
+            source_section="recently_added",
+        )
+    )
+    movie2, _ = movies.upsert(
+        MovieCreate(
+            title="HIT 4",
+            year=2026,
+            status=MediaStatus.RELEASED,
+            genres="Action, Thriller",
+            tmdb_rating=9.1,
+            tmdb_votes=1200,
+            tvdb_score=900.0,
+            popularity=120.0,
+            trending_rank=1,
+            source_section="top_releases",
+        )
+    )
+    for m in (movie1, movie2):
+        streams.upsert(
+            StreamCreate(
+                media_type=MediaType.MOVIE,
+                media_id=m.id,
+                resolution=Resolution.FHD_1080P,
+                codec=Codec.X265,
+                magnet="magnet:?xt=urn:btih:1234567890abcdef1234567890abcdef12345678",
+                source_url="https://example.com/mov1",
+            )
+        )
+    streams.upsert(
+        StreamCreate(
+            media_type=MediaType.MOVIE,
+            media_id=movie1.id,
+            resolution=Resolution.UHD_2160P,
+            codec=Codec.X265,
+            magnet="magnet:?xt=urn:btih:abcdef1234567890abcdef1234567890abcdef12",
+            source_url="https://example.com/mov1",
+        )
+    )
+
+    series, _ = series_repo.upsert(
+        SeriesCreate(
+            title="Family Man",
+            year=2025,
+            status=MediaStatus.RELEASED,
+            genres="Action, Drama",
+            streaming_provider="Prime Video",
+            tmdb_rating=8.7,
+            tmdb_votes=800,
+            tvdb_score=700.0,
+            popularity=95.0,
+            trending_rank=1,
+            source_section="top_releases",
+        )
+    )
+    for ep_num in range(1, 7):
+        ep, _ = episodes_repo.upsert(
+            EpisodeCreate(
+                series_id=series.id,
+                season=3,
+                episode=ep_num,
+                title=f"Family Man S03E{ep_num:02d}",
+            )
+        )
+        if ep_num == 5:
+            streams.upsert(
+                StreamCreate(
+                    media_type=MediaType.EPISODE,
+                    media_id=ep.id,
+                    resolution=Resolution.HD_720P,
+                    codec=Codec.X265,
+                    magnet="magnet:?xt=urn:btih:aaaa0987654321fedcba0987654321fedcba09",
+                    source_url="https://example.com/ser1",
+                )
+            )
+        if ep_num == 6:
+            streams.upsert(
+                StreamCreate(
+                    media_type=MediaType.EPISODE,
+                    media_id=ep.id,
+                    resolution=Resolution.FHD_1080P,
+                    codec=Codec.X265,
+                    magnet="magnet:?xt=urn:btih:fedcba0987654321fedcba0987654321fedcba09",
+                    source_url="https://example.com/ser1",
+                )
+            )
+            streams.upsert(
+                StreamCreate(
+                    media_type=MediaType.EPISODE,
+                    media_id=ep.id,
+                    resolution=Resolution.HD_720P,
+                    codec=Codec.X265,
+                    magnet="magnet:?xt=urn:btih:bbbb0987654321fedcba0987654321fedcba09",
+                    source_url="https://example.com/ser1",
+                )
+            )
+    return db
+
+
+def test_unified_catalog_views_and_pre_ott_tags(tmp_path: Path) -> None:
+    db = _seed_sample_db(tmp_path / "dash.db")
+    movies = MovieRepository(db)
+    movies.upsert(MovieCreate(title="Pre Release Film", year=2026, status=MediaStatus.PRE_RELEASE))
+
+    all_output = render_dashboard(db, view=CatalogView.ALL)
+    assert "NEW RELEASES" not in all_output
+    assert "CATALOG" in all_output
+    assert "[MOV0001] Lucky Baskhar (2024) FHD [1080p][4K]" in all_output
+    assert "[MOV0003] Pre Release Film (2026) PRE" in all_output
+    assert "[SER0001] Family Man (2025) FHD" in all_output
+    assert "  S03E01-E06" in all_output
+
+    recent_output = render_dashboard(db, view=CatalogView.RECENT, recent_days=7)
+    assert "CATALOG - RECENTLY ADDED (LAST 7 DAYS)" in recent_output
+    assert "[MOV0001] Lucky Baskhar (2024) FHD [1080p][4K]" in recent_output
+
+    top_rated_output = render_dashboard(db, view=CatalogView.TOP_RATED)
+    assert "CATALOG - TOP RATED (TMDB / TVDB)" in top_rated_output
+    assert top_rated_output.index("HIT 4") < top_rated_output.index("Lucky Baskhar")
+    assert "[MOV0002] HIT 4 (2026) FHD [1080p][TMDB 9.1][TVDB 900]" in top_rated_output
+
+    trending_output = render_dashboard(db, view=CatalogView.TRENDING)
+    assert "CATALOG - TOP TRENDING" in trending_output
+    assert "[#1]" in trending_output
+    assert trending_output.index("HIT 4") < trending_output.index("Lucky Baskhar")
+
+
+def test_fastapi_stremio_endpoints_and_catalog_views(tmp_path: Path) -> None:
+    db_path = tmp_path / "api.db"
+    _seed_sample_db(db_path)
+
+    settings = Settings(
+        db_path=db_path,
+        log_dir=tmp_path / "logs",
+        state_file=tmp_path / "state.json",
+        unresolved_file=tmp_path / "unresolved.json",
+        cache_file=tmp_path / "cache.json",
+        poster_cache_dir=tmp_path / "posters_cache",
+        logos_dir=tmp_path / "logos_assets",
+        catalog_page_size=1,
+        poster_overlay=True,
+    )
+    app = create_app(settings)
+    client = TestClient(app)
+
+    manifest = client.get("/manifest.json")
+    assert manifest.status_code == 200
+    manifest_json = manifest.json()
+    assert manifest_json["id"] == "org.telugu.catalog"
+    assert [(c["type"], c["id"], c["name"], c["posterShape"]) for c in manifest_json["catalogs"]] == [
+        ("movie", "telugu_recent", "Recently Added (Telugu)", "poster"),
+        ("series", "telugu_recent", "Recently Added (Telugu)", "poster"),
+        ("movie", "telugu_trending", "Trending Now (Telugu)", "poster"),
+        ("series", "telugu_trending", "Trending Now (Telugu)", "poster"),
+    ]
+
+    # Recently Added -> vertical poster shape, clean title without year/tag
+    cat_recent_p1 = client.get("/catalog/movie/telugu_recent.json")
+    assert cat_recent_p1.status_code == 200
+    meta_p1 = cat_recent_p1.json()["metas"][0]
+    assert meta_p1["posterShape"] == "poster"
+    assert "/poster/movie/" in meta_p1["poster"]
+    assert "shape=poster" in meta_p1["poster"]
+    assert meta_p1["name"] in {"Lucky Baskhar", "HIT 4"}
+    assert meta_p1["releaseInfo"] in {"2024", "2026"}
+
+    # Trending Now -> also vertical poster shape with rank=1
+    cat_trend_mov = client.get("/catalog/movie/telugu_trending.json")
+    assert cat_trend_mov.status_code == 200
+    trend_meta = cat_trend_mov.json()["metas"][0]
+    assert trend_meta["posterShape"] == "poster"
+    assert "shape=poster&rank=1" in trend_meta["poster"]
+
+    # Poster endpoint generates and caches both unranked and ranked vertical posters
+    poster_resp = client.get("/poster/movie/MOV0001.jpg?shape=poster")
+    assert poster_resp.status_code == 200
+    assert poster_resp.headers["content-type"] == "image/jpeg"
+    assert poster_resp.content[:2] == b"\xff\xd8"
+    assert (tmp_path / "posters_cache" / "MOV0001_poster_r0_NETFLIX_8.4_2024_THRILLER.jpg").exists()
+    assert (tmp_path / "logos_assets" / "netflix.png").exists()
+
+    ranked_poster_resp = client.get("/poster/movie/MOV0002.jpg?shape=poster&rank=1")
+    assert ranked_poster_resp.status_code == 200
+    assert (tmp_path / "posters_cache" / "MOV0002_poster_r1_FHD_9.1_2026_ACTION.jpg").exists()
+    assert (tmp_path / "logos_assets" / "fhd.png").exists()
+
+    # Toggle poster_overlay off -> falls back to original URLs and appends FHD/PRE
+    settings_no_overlay = Settings(
+        db_path=db_path,
+        log_dir=tmp_path / "logs",
+        state_file=tmp_path / "state.json",
+        unresolved_file=tmp_path / "unresolved.json",
+        cache_file=tmp_path / "cache.json",
+        poster_cache_dir=tmp_path / "posters_cache",
+        poster_overlay=False,
+    )
+    client_plain = TestClient(create_app(settings_no_overlay))
+    plain_metas = client_plain.get("/catalog/movie/telugu_recent.json").json()["metas"]
+    assert plain_metas[0]["poster"] is None
+    assert plain_metas[0]["name"].endswith(" FHD")
+
+    cat_recent_p2 = client.get("/catalog/movie/telugu_recent/skip=1.json")
+    assert cat_recent_p2.status_code == 200
+    assert len(cat_recent_p2.json()["metas"]) == 1
+    assert meta_p1["id"] != cat_recent_p2.json()["metas"][0]["id"]
+
+    cat_trending = client.get("/catalog/series/telugu_trending.json")
+    assert cat_trending.status_code == 200
+    assert cat_trending.json()["metas"][0]["name"] == "Family Man"
+    assert cat_trending.json()["metas"][0]["releaseInfo"] == "2025"
+
+    meta_ser = client.get("/meta/series/SER0001.json")
+    assert meta_ser.status_code == 200
+    assert meta_ser.json()["meta"]["name"] == "Family Man"
+    assert meta_ser.json()["meta"]["description"].startswith("FHD • Prime Video •")
+    assert meta_ser.json()["meta"]["genres"] == ["Action", "Drama"]
+    assert len(meta_ser.json()["meta"]["videos"]) == 6
+
+    # Movie has both 1080p and 2160p stored -> addon returns ONLY single 1080p stream
+    stream_mov = client.get("/stream/movie/MOV0001.json")
+    assert stream_mov.status_code == 200
+    assert len(stream_mov.json()["streams"]) == 1
+    assert stream_mov.json()["streams"][0]["name"] == "TeluguCatalog\n1080p"
+    assert stream_mov.json()["streams"][0]["sources"] == [
+        "dht:1234567890abcdef1234567890abcdef12345678"
+    ]
+
+    # Zero/unrated TMDB scores must not emit imdbRating: "0.0"
+    MovieRepository(DatabaseManager(db_path)).upsert(
+        MovieCreate(title="Unrated Film", year=2026, status=MediaStatus.PRE_RELEASE, tmdb_rating=0.0)
+    )
+    unrated_meta = client.get("/meta/movie/MOV0003.json").json()["meta"]
+    assert "imdbRating" not in unrated_meta
+
+    # Episode 6 has 1080p + 720p -> returns ONLY 1080p
+    stream_ep6 = client.get("/stream/series/SER0001:3:6.json")
+    assert stream_ep6.status_code == 200
+    assert len(stream_ep6.json()["streams"]) == 1
+    assert stream_ep6.json()["streams"][0]["name"] == "TeluguCatalog\n1080p"
+    assert stream_ep6.json()["streams"][0]["infoHash"] == "fedcba0987654321fedcba0987654321fedcba09"
+
+    # Episode 5 has only 720p -> falls back to single 720p stream
+    stream_ep5 = client.get("/stream/series/SER0001:3:5.json")
+    assert stream_ep5.status_code == 200
+    assert len(stream_ep5.json()["streams"]) == 1
+    assert stream_ep5.json()["streams"][0]["name"] == "TeluguCatalog\n720p"
+
+
+def test_tmdb_and_tvdb_enrichment_clients(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setenv("TMDB_API_KEY", "tmdb-env-key")
+    monkeypatch.setenv("TVDB_API_KEY", "tvdb-env-key")
+
+    cache_file = tmp_path / "cache.json"
+    mock_session = MagicMock()
+
+    tmdb_search_resp = MagicMock()
+    tmdb_search_resp.json.return_value = {
+        "results": [
+            {
+                "id": 999,
+                "vote_average": 8.6,
+                "vote_count": 340,
+                "popularity": 55.2,
+                "poster_path": "/abc.jpg",
+                "backdrop_path": "/back.jpg",
+                "overview": "TMDB overview",
+            }
+        ]
+    }
+    tmdb_details_resp = MagicMock()
+    tmdb_details_resp.json.return_value = {
+        "backdrop_path": "/back780.jpg",
+        "genres": [{"name": "Action"}, {"name": "Drama"}],
+        "created_by": [{"name": "Raj & DK"}],
+        "watch/providers": {"results": {"IN": {"flatrate": [{"provider_name": "Amazon Prime Video"}]}}},
+        "networks": [{"name": "Amazon"}],
+    }
+    tvdb_login_resp = MagicMock()
+    tvdb_login_resp.json.return_value = {"data": {"token": "jwt-token"}}
+    tvdb_search_resp = MagicMock()
+    tvdb_search_resp.json.return_value = {
+        "data": [
+            {
+                "tvdb_id": "series-4242",
+                "image_url": "https://artworks.thetvdb.com/poster.jpg",
+                "overview": "TVDB overview",
+            }
+        ]
+    }
+    tvdb_detail_resp = MagicMock()
+    tvdb_detail_resp.json.return_value = {"data": {"id": 4242, "score": 815}}
+
+    mock_session.get.side_effect = [
+        tmdb_search_resp,
+        tmdb_details_resp,
+        tvdb_search_resp,
+        tvdb_detail_resp,
+    ]
+    mock_session.post.return_value = tvdb_login_resp
+
+    tmdb = TmdbClient(cache_file=cache_file, session=mock_session)
+    tvdb = TvdbClient(cache_file=cache_file, session=mock_session)
+    matcher = MetadataMatcher(tmdb_client=tmdb, tvdb_client=tvdb)
+
+    enriched = matcher.enrich(title="Family Man", year=2025, media_type=MediaType.SERIES)
+    assert tmdb.api_key == "tmdb-env-key"
+    assert tvdb.api_key == "tvdb-env-key"
+    assert enriched.tmdb_id == 999
+    assert enriched.tmdb_rating == 8.6
+    assert enriched.tmdb_votes == 340
+    assert enriched.tvdb_id == 4242
+    assert enriched.tvdb_score == 815.0
+    assert enriched.popularity == 55.2
+    assert enriched.poster_url == "https://image.tmdb.org/t/p/w500/abc.jpg"
+    assert enriched.backdrop_url == "https://image.tmdb.org/t/p/w780/back780.jpg"
+    assert enriched.genres == "Action, Drama"
+    assert enriched.director == "Raj & DK"
+    assert enriched.streaming_provider == "Prime Video"
+
+
+def test_poster_url_versioning_and_logo_invalidation(tmp_path: Path) -> None:
+    import os
+    from PIL import Image
+    from metadata.logos import resolve_logo_key
+
+    assert resolve_logo_key("Crunchyroll Amazon Channel") == "crunchyroll"
+    assert resolve_logo_key("Vrott Amazon Channel") == "vrott"
+    assert resolve_logo_key("ManoramaMAX Amazon Channel") == "manoramamax"
+
+    db_path = tmp_path / "ver.db"
+    _seed_sample_db(db_path)
+    logos_dir = tmp_path / "logos_assets"
+    posters_dir = tmp_path / "posters_cache"
+    settings = Settings(
+        db_path=db_path,
+        log_dir=tmp_path / "logs",
+        state_file=tmp_path / "state.json",
+        unresolved_file=tmp_path / "unresolved.json",
+        cache_file=tmp_path / "cache.json",
+        poster_cache_dir=posters_dir,
+        logos_dir=logos_dir,
+        poster_overlay=True,
+    )
+    client = TestClient(create_app(settings))
+
+    mov_recent_1 = client.get("/catalog/movie/telugu_recent.json").json()["metas"][0]["poster"]
+    ser_recent_1 = client.get("/catalog/series/telugu_recent.json").json()["metas"][0]["poster"]
+    assert "&v=" in mov_recent_1
+    assert "&v=" in ser_recent_1
+
+    # Fetch once so JPEG overlay + netflix.png exist on disk.
+    first_img = client.get("/poster/movie/MOV0001.jpg?shape=poster").content
+    cached_jpg = posters_dir / "MOV0001_poster_r0_NETFLIX_8.4_2024_THRILLER.jpg"
+    assert cached_jpg.exists()
+
+    # Replace netflix.png with a newer file -> both catalog ?v= token and cached JPEG refresh.
+    netflix_png = logos_dir / "netflix.png"
+    old_mtime = cached_jpg.stat().st_mtime_ns
+    Image.new("RGBA", (64, 64), (255, 0, 0, 255)).save(netflix_png, format="PNG")
+    os.utime(netflix_png, ns=(old_mtime + 2_000_000_000, old_mtime + 2_000_000_000))
+
+    mov_recent_2 = client.get("/catalog/movie/telugu_recent.json").json()["metas"][0]["poster"]
+    ser_recent_2 = client.get("/catalog/series/telugu_recent.json").json()["metas"][0]["poster"]
+    assert mov_recent_2 != mov_recent_1
+    assert ser_recent_2 != ser_recent_1
+
+    second_img = client.get("/poster/movie/MOV0001.jpg?shape=poster").content
+    assert second_img != first_img
