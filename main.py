@@ -6,9 +6,12 @@ import argparse
 import signal
 import sys
 import time
+from pathlib import Path
 from typing import Any
 
 import uvicorn
+
+from api.static_export import export_static_site
 
 from config import Settings, get_settings
 from database.db import DatabaseManager
@@ -668,6 +671,21 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Port for FastAPI server when --api is used (default: 8000).",
     )
     parser.add_argument(
+        "--export-static",
+        action="store_true",
+        help="Export static manifest.json, catalog, meta, stream, and poster files for GitHub Pages.",
+    )
+    parser.add_argument(
+        "--out-dir",
+        default="dist",
+        help="Output directory for --export-static (default: dist).",
+    )
+    parser.add_argument(
+        "--public-base-url",
+        default="",
+        help="Public HTTPS base URL embedded in exported poster links (e.g. https://user.github.io/repo).",
+    )
+    parser.add_argument(
         "--report-only",
         "--no-scrape",
         action="store_true",
@@ -692,6 +710,22 @@ def main(argv: list[str] | None = None) -> int:
     if args.api:
         logger.info("Starting FastAPI server on http://%s:%d", args.host, args.port)
         uvicorn.run("api.app:app", host=args.host, port=args.port, reload=False)
+        return 0
+
+    if args.export_static:
+        out_path = Path(args.out_dir)
+        db = DatabaseManager(settings.db_path)
+        stats = export_static_site(
+            db,
+            settings,
+            out_path,
+            public_base_url=args.public_base_url,
+        )
+        print(
+            f"Exported static Stremio addon to {out_path} "
+            f"(movies={stats.movies}, series={stats.series}, "
+            f"pages={stats.catalog_pages}, posters={stats.posters}, streams={stats.stream_files})"
+        )
         return 0
 
     pipeline = CatalogPipeline(settings)

@@ -13,6 +13,49 @@ from config import Settings, get_settings
 from database.db import DatabaseManager
 
 
+def build_manifest_payload() -> dict[str, object]:
+    """Return the Stremio/Nuvio addon manifest payload."""
+    return {
+        "id": "org.telugu.catalog",
+        "version": "1.0.0",
+        "name": "Telugu Media Catalog",
+        "description": "Curated Telugu movies and series catalog with preferred x265 streams.",
+        "resources": ["catalog", "meta", "stream"],
+        "types": ["movie", "series"],
+        "idPrefixes": ["MOV", "SER"],
+        "catalogs": [
+            {
+                "type": "movie",
+                "id": "telugu_recent",
+                "name": "Recently Added (Telugu)",
+                "posterShape": "poster",
+                "extra": [{"name": "skip"}],
+            },
+            {
+                "type": "series",
+                "id": "telugu_recent",
+                "name": "Recently Added (Telugu)",
+                "posterShape": "poster",
+                "extra": [{"name": "skip"}],
+            },
+            {
+                "type": "movie",
+                "id": "telugu_trending",
+                "name": "Trending Now (Telugu)",
+                "posterShape": "poster",
+                "extra": [{"name": "skip"}],
+            },
+            {
+                "type": "series",
+                "id": "telugu_trending",
+                "name": "Trending Now (Telugu)",
+                "posterShape": "poster",
+                "extra": [{"name": "skip"}],
+            },
+        ],
+    }
+
+
 def create_app(settings: Settings | None = None) -> FastAPI:
     """Create and configure the FastAPI Stremio-compatible addon service."""
     cfg = settings or get_settings()
@@ -40,45 +83,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     @application.get("/manifest.json")
     def addon_manifest() -> dict[str, object]:
-        return {
-            "id": "org.telugu.catalog",
-            "version": "1.0.0",
-            "name": "Telugu Media Catalog",
-            "description": "Curated Telugu movies and series catalog with preferred x265 streams.",
-            "resources": ["catalog", "meta", "stream"],
-            "types": ["movie", "series"],
-            "idPrefixes": ["MOV", "SER"],
-            "catalogs": [
-                {
-                    "type": "movie",
-                    "id": "telugu_recent",
-                    "name": "Recently Added (Telugu)",
-                    "posterShape": "poster",
-                    "extra": [{"name": "skip"}],
-                },
-                {
-                    "type": "series",
-                    "id": "telugu_recent",
-                    "name": "Recently Added (Telugu)",
-                    "posterShape": "poster",
-                    "extra": [{"name": "skip"}],
-                },
-                {
-                    "type": "movie",
-                    "id": "telugu_trending",
-                    "name": "Trending Now (Telugu)",
-                    "posterShape": "poster",
-                    "extra": [{"name": "skip"}],
-                },
-                {
-                    "type": "series",
-                    "id": "telugu_trending",
-                    "name": "Trending Now (Telugu)",
-                    "posterShape": "poster",
-                    "extra": [{"name": "skip"}],
-                },
-            ],
-        }
+        return build_manifest_payload()
 
     application.include_router(catalog_router)
     application.include_router(meta_router)

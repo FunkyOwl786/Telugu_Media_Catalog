@@ -408,3 +408,66 @@ def test_poster_url_versioning_and_logo_invalidation(tmp_path: Path) -> None:
 
     second_img = client.get("/poster/movie/MOV0001.jpg?shape=poster").content
     assert second_img != first_img
+
+
+def test_export_static_site_and_cli(tmp_path: Path, monkeypatch) -> None:
+    import json
+    import os
+    from api.static_export import export_static_site
+    from main import main as cli_main
+
+    db_path = tmp_path / "static.db"
+    db = _seed_sample_db(db_path)
+    out_dir = tmp_path / "dist"
+    settings = Settings(
+        db_path=db_path,
+        log_dir=tmp_path / "logs",
+        state_file=tmp_path / "state.json",
+        unresolved_file=tmp_path / "unresolved.json",
+        cache_file=tmp_path / "cache.json",
+        poster_cache_dir=tmp_path / "posters_cache",
+        logos_dir=tmp_path / "logos_assets",
+        catalog_page_size=1,
+        poster_overlay=True,
+    )
+    base_url = "https://example.github.io/telugu_catalog"
+    stats = export_static_site(db, settings, out_dir, public_base_url=base_url, workers=2)
+
+    assert stats.movies == 2
+    assert stats.series == 1
+    assert (out_dir / ".nojekyll").exists()
+    assert (out_dir / "index.html").exists()
+
+    manifest = json.loads((out_dir / "manifest.json").read_text(encoding="utf-8"))
+    assert manifest["id"] == "org.telugu.catalog"
+
+    recent_p1 = json.loads((out_dir / "catalog" / "movie" / "telugu_recent.json").read_text(encoding="utf-8"))
+    recent_p2 = json.loads((out_dir / "catalog" / "movie" / "telugu_recent" / "skip=1.json").read_text(encoding="utf-8"))
+    assert len(recent_p1["metas"]) == 1
+    assert len(recent_p2["metas"]) == 1
+    assert recent_p1["metas"][0]["poster"].startswith(f"{base_url}/poster/movie/")
+    assert "?v=" in recent_p1["metas"][0]["poster"]
+
+    trending_mov = json.loads((out_dir / "catalog" / "movie" / "telugu_trending.json").read_text(encoding="utf-8"))
+    assert "_r1.jpg?v=" in trending_mov["metas"][0]["poster"]
+
+    assert (out_dir / "poster" / "movie" / "MOV0001.jpg").read_bytes()[:2] == b"\xff\xd8"
+    assert (out_dir / "poster" / "movie" / "MOV0002_r1.jpg").read_bytes()[:2] == b"\xff\xd8"
+
+    mov_meta = json.loads((out_dir / "meta" / "movie" / "MOV0001.json").read_text(encoding="utf-8"))
+    assert mov_meta["meta"]["name"] == "Lucky Baskhar"
+    mov_stream = json.loads((out_dir / "stream" / "movie" / "MOV0001.json").read_text(encoding="utf-8"))
+    assert mov_stream["streams"][0]["name"] == "TeluguCatalog\n1080p"
+
+    if os.name != "nt":
+        ep_stream = json.loads((out_dir / "stream" / "series" / "SER0001:3:6.json").read_text(encoding="utf-8"))
+        assert ep_stream["streams"][0]["name"] == "TeluguCatalog\n1080p"
+
+    # CLI entry point test (--export-static)
+    cli_out = tmp_path / "cli_dist"
+    monkeypatch.setenv("DB_PATH", str(db_path))
+    monkeypatch.setenv("LOG_DIR", str(tmp_path / "logs"))
+    monkeypatch.setenv("POSTER_CACHE_DIR", str(tmp_path / "posters_cache"))
+    monkeypatch.setenv("LOGOS_DIR", str(tmp_path / "logos_assets"))
+    assert cli_main(["--export-static", "--out-dir", str(cli_out), "--public-base-url", base_url]) == 0
+    assert (cli_out / "manifest.json").exists()

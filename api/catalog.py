@@ -24,13 +24,27 @@ def _is_trending_catalog(catalog_id: str) -> bool:
     return "trending" in catalog_id.lower()
 
 
-def _select_items(
+def _filter_suppressed_pre(items: list[Any]) -> list[Any]:
+    """Suppress PRE entries when a matching RELEASED work (by title/year/director) exists."""
+    released_items = [item for item in items if item.status == MediaStatus.RELEASED]
+    return [
+        item
+        for item in items
+        if item.status == MediaStatus.RELEASED
+        or not any(
+            is_same_work(
+                item.title, item.year, item.director, rel.title, rel.year, rel.director
+            )
+            for rel in released_items
+        )
+    ]
+
+
+def _load_filtered_catalog_items(
     repo: MovieRepository | SeriesRepository,
     catalog_id: str,
-    skip: int,
-    page_size: int,
 ) -> list[Any]:
-    """Select items from the unified catalog with pagination and director-aware PRE suppression."""
+    """Load and deduplicate all items belonging to a catalog id."""
     cid = catalog_id.lower()
     if cid in {"telugu_recent", "telugu_movies_recent", "telugu_series_recent"}:
         items = repo.list_catalog_recent()
@@ -42,19 +56,17 @@ def _select_items(
         items = repo.list_all()
     else:
         raise HTTPException(status_code=404, detail=f"Unknown catalog id: {catalog_id}")
+    return _filter_suppressed_pre(items)
 
-    released_items = [item for item in items if item.status == MediaStatus.RELEASED]
-    filtered = [
-        item
-        for item in items
-        if item.status == MediaStatus.RELEASED
-        or not any(
-            is_same_work(
-                item.title, item.year, item.director, rel.title, rel.year, rel.director
-            )
-            for rel in released_items
-        )
-    ]
+
+def _select_items(
+    repo: MovieRepository | SeriesRepository,
+    catalog_id: str,
+    skip: int,
+    page_size: int,
+) -> list[Any]:
+    """Select items from the unified catalog with pagination and director-aware PRE suppression."""
+    filtered = _load_filtered_catalog_items(repo, catalog_id)
     start = max(0, skip)
     return filtered[start : start + page_size]
 
@@ -89,13 +101,20 @@ def _to_meta_summary(
     base_url: str,
     has_1080p: bool,
     poster_version: str = "",
+    static_poster_paths: bool = False,
 ) -> dict[str, Any]:
     """Serialize a Movie or Series into a vertical-poster Stremio grid meta entry."""
     if poster_overlay:
         display_name = item.title
-        rank_qs = f"&rank={rank}" if rank is not None else ""
-        ver_qs = f"&v={poster_version}" if poster_version else ""
-        poster: str | None = f"{base_url}/poster/{media_type}/{item.catalog_id}.jpg?shape=poster{rank_qs}{ver_qs}"
+        if static_poster_paths:
+            rank_suffix = f"_r{rank}" if rank is not None else ""
+            ver_qs = f"?v={poster_version}" if poster_version else ""
+            poster_path = f"/poster/{media_type}/{item.catalog_id}{rank_suffix}.jpg{ver_qs}"
+            poster: str | None = f"{base_url}{poster_path}" if base_url else poster_path
+        else:
+            rank_qs = f"&rank={rank}" if rank is not None else ""
+            ver_qs = f"&v={poster_version}" if poster_version else ""
+            poster = f"{base_url}/poster/{media_type}/{item.catalog_id}.jpg?shape=poster{rank_qs}{ver_qs}"
     else:
         display_name = format_display_title(
             item.title,
@@ -123,33 +142,40 @@ def _to_meta_summary(
     return meta
 
 
-def _build_catalog_response(
+def build_catalog_payload(
+    db_manager: Any,
+    settings: Any,
     media_type: str,
     catalog_id: str,
-    skip: int,
-    request: Request,
+    *,
+    skip: int = 0,
+    base_url: str = "",
+    static_poster_paths: bool = False,
+    filtered_items: list[Any] | None = None,
 ) -> dict[str, Any]:
-    """Shared handler for paginated and unpaginated Stremio catalog routes."""
-    db_manager = request.app.state.db_manager
-    settings = request.app.state.settings
+    """Build a Stremio catalog response dict for either live API or static Pages export."""
     page_size = getattr(settings, "catalog_page_size", 100)
     poster_overlay = getattr(settings, "poster_overlay", True)
     logos_dir = Path(getattr(settings, "logos_dir", Path("assets/logos")))
     logos_fp = get_logos_fingerprint(logos_dir) if poster_overlay else ""
-    base_url = str(request.base_url).rstrip("/")
+    clean_base_url = base_url.rstrip("/")
     is_trending = _is_trending_catalog(catalog_id)
     stream_repo = StreamRepository(db_manager)
 
-    if media_type == "movie":
-        items = _select_items(MovieRepository(db_manager), catalog_id, skip=skip, page_size=page_size)
-    elif media_type == "series":
-        items = _select_items(SeriesRepository(db_manager), catalog_id, skip=skip, page_size=page_size)
-    else:
-        raise HTTPException(status_code=404, detail=f"Unsupported catalog type: {media_type}")
+    if filtered_items is None:
+        if media_type == "movie":
+            filtered_items = _load_filtered_catalog_items(MovieRepository(db_manager), catalog_id)
+        elif media_type == "series":
+            filtered_items = _load_filtered_catalog_items(SeriesRepository(db_manager), catalog_id)
+        else:
+            raise HTTPException(status_code=404, detail=f"Unsupported catalog type: {media_type}")
+
+    start = max(0, skip)
+    items = filtered_items[start : start + page_size]
 
     metas = []
     for idx, item in enumerate(items):
-        rank = (max(0, skip) + idx + 1) if is_trending else None
+        rank = (start + idx + 1) if is_trending else None
         needs_quality = (not poster_overlay) or (
             item.status == MediaStatus.RELEASED and not item.streaming_provider
         )
@@ -166,12 +192,31 @@ def _build_catalog_response(
                 media_type,
                 rank=rank,
                 poster_overlay=poster_overlay,
-                base_url=base_url,
+                base_url=clean_base_url,
                 has_1080p=has_1080p,
                 poster_version=poster_version,
+                static_poster_paths=static_poster_paths,
             )
         )
     return {"metas": metas}
+
+
+def _build_catalog_response(
+    media_type: str,
+    catalog_id: str,
+    skip: int,
+    request: Request,
+) -> dict[str, Any]:
+    """Shared handler for paginated and unpaginated Stremio catalog routes."""
+    return build_catalog_payload(
+        request.app.state.db_manager,
+        request.app.state.settings,
+        media_type,
+        catalog_id,
+        skip=skip,
+        base_url=str(request.base_url),
+        static_poster_paths=False,
+    )
 
 
 @router.get("/catalog/{media_type}/{catalog_id}.json")

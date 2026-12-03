@@ -1,0 +1,95 @@
+name: Publish Stremio Manifest to GitHub Pages
+
+on:
+  schedule:
+    # Run 4 times daily (00:00, 06:00, 12:00, 18:00 UTC)
+    - cron: "0 */6 * * *"
+  workflow_dispatch:
+  push:
+    branches:
+      - main
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+jobs:
+  build-and-publish:
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: requirements.txt
+
+      - name: Install system fonts and Python dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends fonts-dejavu-core
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Restore persisted catalog database and poster cache
+        uses: actions/cache@v4
+        with:
+          path: data
+          key: catalog-data-${{ github.run_id }}
+          restore-keys: |
+            catalog-data-
+
+      - name: Run catalog scraper and metadata enrichment
+        env:
+          TMDB_API_KEY: ${{ secrets.TMDB_API_KEY }}
+          TVDB_API_KEY: ${{ secrets.TVDB_API_KEY }}
+          TVDB_PIN: ${{ secrets.TVDB_PIN }}
+          SOURCES: ${{ vars.SOURCES || 'tamilmv,movierulz' }}
+          TAMILMV_URL: ${{ vars.TAMILMV_URL }}
+          MOVIERULZ_URL: ${{ vars.MOVIERULZ_URL || 'https://www.5movierulz.diamonds/category/telugu-movies-{year}' }}
+          PREFERRED_PRE_SOURCES: ${{ vars.PREFERRED_PRE_SOURCES || 'tamilmv' }}
+          STREAM_PRIORITY_MODE: ${{ vars.STREAM_PRIORITY_MODE || 'health' }}
+          ADDON_PREFERRED_RESOLUTIONS: ${{ vars.ADDON_PREFERRED_RESOLUTIONS || '1080p,720p' }}
+          POSTER_OVERLAY: ${{ vars.POSTER_OVERLAY || 'true' }}
+        run: |
+          python main.py --recent || echo "::warning::Scrape step reported errors; continuing static export from stored database."
+
+      - name: Export static Stremio addon site
+        env:
+          CUSTOM_BASE_URL: ${{ vars.PUBLIC_BASE_URL }}
+          OWNER: ${{ github.repository_owner }}
+          REPO_NAME: ${{ github.event.repository.name }}
+        run: |
+          if [ -n "$CUSTOM_BASE_URL" ]; then
+            PUBLIC_BASE_URL="${CUSTOM_BASE_URL%/}"
+          elif [ "$REPO_NAME" = "${OWNER}.github.io" ]; then
+            PUBLIC_BASE_URL="https://${OWNER}.github.io"
+          else
+            PUBLIC_BASE_URL="https://${OWNER}.github.io/${REPO_NAME}"
+          fi
+          echo "Publishing addon with public base URL: $PUBLIC_BASE_URL"
+          python main.py --export-static --public-base-url "$PUBLIC_BASE_URL" --out-dir dist
+
+      - name: Configure GitHub Pages
+        uses: actions/configure-pages@v5
+
+      - name: Upload Pages artifact
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: dist
+
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4

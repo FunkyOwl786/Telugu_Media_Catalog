@@ -43,11 +43,14 @@ def _format_meta_description(item: Any, quality_label: str, display_name: str) -
     return f"{header}\n\n{body}" if header else body
 
 
-@router.get("/meta/{media_type}/{item_id}.json")
-def get_meta(media_type: str, item_id: str, request: Request) -> dict[str, Any]:
-    """Return detailed metadata (including episodes for series and backdrop background)."""
-    db_manager = request.app.state.db_manager
-    poster_overlay = getattr(request.app.state.settings, "poster_overlay", True)
+def build_meta_payload(
+    db_manager: Any,
+    settings: Any,
+    media_type: str,
+    item_id: str,
+) -> dict[str, Any]:
+    """Build detailed /meta/{type}/{id}.json payload for live API or static export."""
+    poster_overlay = getattr(settings, "poster_overlay", True)
     numeric_id = parse_numeric_id(item_id)
     stream_repo = StreamRepository(db_manager)
 
@@ -114,3 +117,14 @@ def get_meta(media_type: str, item_id: str, request: Request) -> dict[str, Any]:
         return {"meta": meta}
 
     raise HTTPException(status_code=404, detail=f"Unsupported media type: {media_type}")
+
+
+@router.get("/meta/{media_type}/{item_id}.json")
+def get_meta(media_type: str, item_id: str, request: Request) -> dict[str, Any]:
+    """Return detailed metadata (including episodes for series and backdrop background)."""
+    return build_meta_payload(
+        request.app.state.db_manager,
+        request.app.state.settings,
+        media_type,
+        item_id,
+    )

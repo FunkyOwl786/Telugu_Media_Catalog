@@ -58,11 +58,13 @@ def _stream_to_stremio(stream: Stream) -> dict[str, Any]:
     return payload
 
 
-@router.get("/stream/{media_type}/{item_id}.json")
-def get_streams(media_type: str, item_id: str, request: Request) -> dict[str, Any]:
-    """Return prioritized stream(s) — default single best (1080p if present, else 720p)."""
-    db_manager = request.app.state.db_manager
-    settings = request.app.state.settings
+def build_stream_payload(
+    db_manager: Any,
+    settings: Any,
+    media_type: str,
+    item_id: str,
+) -> dict[str, Any]:
+    """Build /stream/{type}/{id}.json payload for live API or static export."""
     preferred = getattr(settings, "addon_preferred_resolutions", ("1080p", "720p"))
     max_streams = getattr(settings, "addon_max_streams", 1)
     stream_repo = StreamRepository(db_manager)
@@ -104,3 +106,14 @@ def get_streams(media_type: str, item_id: str, request: Request) -> dict[str, An
         return {"streams": [_stream_to_stremio(s) for s in chosen]}
 
     raise HTTPException(status_code=404, detail=f"Unsupported media type: {media_type}")
+
+
+@router.get("/stream/{media_type}/{item_id}.json")
+def get_streams(media_type: str, item_id: str, request: Request) -> dict[str, Any]:
+    """Return prioritized stream(s) — default single best (1080p if present, else 720p)."""
+    return build_stream_payload(
+        request.app.state.db_manager,
+        request.app.state.settings,
+        media_type,
+        item_id,
+    )
