@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import re
-from urllib.parse import urljoin
+from urllib.parse import urljoin, urlparse, urlunparse
 
 import requests
 from bs4 import BeautifulSoup
@@ -18,6 +18,63 @@ from utils.normalize import clean_text
 logger = get_logger("scraper.sources.movierulz")
 
 _MOVIERULZ_ID_RE = re.compile(r"-(\d+)\.html(?:[?#].*)?$", re.IGNORECASE)
+_PAGE_SUFFIX_RE = re.compile(r"/page/\d+/?$", re.IGNORECASE)
+
+
+def _strip_page_suffix(url: str) -> str:
+    """Remove any trailing /page/N segment from a category URL."""
+    parsed = urlparse(url.strip())
+    clean_path = _PAGE_SUFFIX_RE.sub("", parsed.path.rstrip("/"))
+    return urlunparse(parsed._replace(path=clean_path, query="", fragment=""))
+
+
+def normalize_movierulz_entry_url(url: str) -> str:
+    """Normalize root mirror URLs to /category/telugu-featured and strip /page/N."""
+    stripped = _strip_page_suffix(url)
+    parsed = urlparse(stripped)
+    if not parsed.path or parsed.path == "/":
+        return urlunparse(parsed._replace(path="/category/telugu-featured"))
+    return stripped
+
+
+def _extract_next_page_url(
+    html: str,
+    current_url: str,
+    base_category_url: str,
+    next_page_num: int,
+) -> str:
+    """Resolve the next pagination page URL dynamically across mirror domains."""
+    soup = BeautifulSoup(html, "html.parser")
+    current_parsed = urlparse(current_url)
+    target_suffix = f"/page/{next_page_num}"
+
+    def _same_origin_url(raw_href: str) -> str:
+        joined = urljoin(f"{current_url.rstrip('/')}/", raw_href.strip())
+        parsed = urlparse(joined)
+        if parsed.netloc and current_parsed.netloc and parsed.netloc != current_parsed.netloc:
+            # Keep mirror domain consistent if page links still point at an older mirror host.
+            parsed = parsed._replace(scheme=current_parsed.scheme, netloc=current_parsed.netloc)
+        return urlunparse(parsed)
+
+    for selector in ("a.next[href]", "a[rel='next'][href]", ".nav-previous a[href]"):
+        anchor = soup.select_one(selector)
+        if anchor and anchor.get("href"):
+            candidate = _same_origin_url(str(anchor["href"]))
+            if candidate.rstrip("/") != current_url.rstrip("/"):
+                return candidate
+
+    for anchor in soup.find_all("a", href=True):
+        href = str(anchor["href"]).strip()
+        label = clean_text(anchor.get_text(" ", strip=True)).lower()
+        if href.rstrip("/").lower().endswith(target_suffix) or any(
+            tok in label for tok in ("next", "older posts", "older entries")
+        ):
+            candidate = _same_origin_url(href)
+            if target_suffix in candidate.lower() and candidate.rstrip("/") != current_url.rstrip("/"):
+                return candidate
+
+    clean_base = _strip_page_suffix(base_category_url).rstrip("/")
+    return f"{clean_base}/page/{next_page_num}"
 
 
 def extract_movierulz_id(url: str) -> str:
@@ -124,27 +181,60 @@ def parse_movierulz_detail_html(html: str, url: str) -> DetailPageData:
 
 
 class MovieRulzSource:
-    """Source adapter for 5movierulz.* category listings."""
+    """Source adapter for 5movierulz.* category listings with multi-page crawling."""
 
-    def __init__(self, urls: list[str], priority: int = 2) -> None:
+    def __init__(self, urls: list[str], priority: int = 2, max_pages: int = 5) -> None:
         self.name = "movierulz"
-        self.urls = urls
+        self.urls = [normalize_movierulz_entry_url(u) for u in urls if u and u.strip()]
         self.priority = priority
+        self.max_pages = max(1, max_pages)
 
     def fetch_listing(self, session: requests.Session, timeout: int) -> list[SourceItem]:
-        """Fetch release links from all configured MovieRulz category URLs."""
+        """Fetch release links across up to max_pages pagination levels per category URL."""
         all_items: list[SourceItem] = []
         seen_ids: set[str] = set()
-        for url in self.urls:
-            logger.info("Phase 1 (movierulz): Fetching %s", url)
-            response = session.get(url, timeout=timeout)
-            response.raise_for_status()
-            for item in parse_movierulz_listing_html(
-                response.text, category_url=url, priority=self.priority
-            ):
-                if item.scoped_topic_id not in seen_ids:
-                    seen_ids.add(item.scoped_topic_id)
-                    all_items.append(item)
+
+        for root_url in self.urls:
+            page_url = root_url
+            effective_base = root_url
+            for page_num in range(1, self.max_pages + 1):
+                logger.info("Phase 1 (movierulz p%d/%d): Fetching %s", page_num, self.max_pages, page_url)
+                try:
+                    response = session.get(page_url, timeout=timeout)
+                    response.raise_for_status()
+                except Exception as exc:
+                    if page_num == 1:
+                        raise
+                    logger.info("MovieRulz pagination stopped on page %d (%s): %s", page_num, page_url, exc)
+                    break
+
+                effective_url = str(getattr(response, "url", "") or page_url)
+                if page_num == 1:
+                    effective_base = _strip_page_suffix(effective_url)
+
+                page_items = parse_movierulz_listing_html(
+                    response.text, category_url=effective_url, priority=self.priority
+                )
+                added_on_page = 0
+                for item in page_items:
+                    if item.scoped_topic_id not in seen_ids:
+                        seen_ids.add(item.scoped_topic_id)
+                        all_items.append(item)
+                        added_on_page += 1
+
+                if not page_items or added_on_page == 0 or page_num >= self.max_pages:
+                    break
+
+                next_url = _extract_next_page_url(
+                    response.text,
+                    current_url=effective_url,
+                    base_category_url=effective_base,
+                    next_page_num=page_num + 1,
+                )
+                if not next_url or next_url.rstrip("/") == effective_url.rstrip("/"):
+                    break
+                page_url = next_url
+
         return all_items
 
     def fetch_detail(self, session: requests.Session, url: str, timeout: int) -> DetailPageData:

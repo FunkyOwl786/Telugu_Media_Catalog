@@ -57,7 +57,13 @@ def build_sources(settings: Settings) -> list[BaseSource]:
         elif key == "movierulz":
             urls = settings.resolve_source_urls(settings.movierulz_url)
             if urls:
-                registry.append(MovieRulzSource(urls=urls, priority=priority_idx))
+                registry.append(
+                    MovieRulzSource(
+                        urls=urls,
+                        priority=priority_idx,
+                        max_pages=getattr(settings, "movierulz_max_pages", 5),
+                    )
+                )
         else:
             logger.warning("Unknown source '%s' in SOURCES config; skipping.", source_key)
 

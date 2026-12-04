@@ -178,6 +178,76 @@ def test_movierulz_listing_detail_and_dynamic_year_url(tmp_path) -> None:
     assert parsed.episodes == [(1, 1), (1, 2), (1, 3), (1, 4), (1, 5), (1, 6)]
 
     cfg = Settings(db_path=tmp_path / "x.db")
+    assert cfg.movierulz_max_pages == 5
     assert cfg.resolve_source_urls(
         "https://www.5movierulz.diamonds/category/telugu-movies-{year}", now_year=2027
     ) == ["https://www.5movierulz.diamonds/category/telugu-movies-2027"]
+
+
+def test_movierulz_crawls_5_pages_across_domain_redirects() -> None:
+    from unittest.mock import MagicMock
+    from scraper.sources.movierulz import MovieRulzSource
+
+    visited_urls: list[str] = []
+
+    def _fake_get(url: str, timeout: int = 10):
+        visited_urls.append(url)
+        page_num = 1
+        if "/page/" in url:
+            page_num = int(url.rstrip("/").split("/page/")[-1])
+
+        resp = MagicMock()
+        # Simulate domain redirect on page 1 from old.example -> newmirror.example
+        resp.url = (
+            "https://www.5movierulz.newmirror/category/telugu-movies-2026"
+            if page_num == 1
+            else url
+        )
+        resp.raise_for_status.return_value = None
+        next_num = page_num + 1
+        # Even if HTML next link points to an old domain, _extract_next_page_url keeps newmirror.example
+        resp.text = f"""
+        <div class="cont_display">
+          <a href="/movie-{page_num}-2026-hdrip-telugu-{9000 + page_num}.html"
+             title="Movie {page_num} (2026) HDRip [Telugu]"></a>
+        </div>
+        <a class="next" href="https://old.example/category/telugu-movies-2026/page/{next_num}">Next</a>
+        """
+        return resp
+
+    session = MagicMock()
+    session.get.side_effect = _fake_get
+
+    src = MovieRulzSource(
+        urls=["https://old.example/category/telugu-movies-2026"],
+        max_pages=5,
+    )
+    items = src.fetch_listing(session, timeout=10)
+
+    # Bare mirror domains and /page/1 URLs also normalize cleanly to /category/telugu-featured.
+    from scraper.sources.movierulz import normalize_movierulz_entry_url
+
+    assert (
+        normalize_movierulz_entry_url("https://www.5movierulz.newmirror")
+        == "https://www.5movierulz.newmirror/category/telugu-featured"
+    )
+    assert (
+        normalize_movierulz_entry_url("https://www.5movierulz.diamonds/category/telugu-featured/page/1")
+        == "https://www.5movierulz.diamonds/category/telugu-featured"
+    )
+
+    assert len(items) == 5
+    assert [i.scoped_topic_id for i in items] == [
+        "movierulz:9001",
+        "movierulz:9002",
+        "movierulz:9003",
+        "movierulz:9004",
+        "movierulz:9005",
+    ]
+    assert visited_urls == [
+        "https://old.example/category/telugu-movies-2026",
+        "https://www.5movierulz.newmirror/category/telugu-movies-2026/page/2",
+        "https://www.5movierulz.newmirror/category/telugu-movies-2026/page/3",
+        "https://www.5movierulz.newmirror/category/telugu-movies-2026/page/4",
+        "https://www.5movierulz.newmirror/category/telugu-movies-2026/page/5",
+    ]

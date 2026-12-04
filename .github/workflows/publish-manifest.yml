@@ -58,7 +58,8 @@ jobs:
           TVDB_PIN: ${{ secrets.TVDB_PIN }}
           SOURCES: ${{ vars.SOURCES || 'tamilmv,movierulz' }}
           TAMILMV_URL: ${{ vars.TAMILMV_URL }}
-          MOVIERULZ_URL: ${{ vars.MOVIERULZ_URL || 'https://www.5movierulz.diamonds/category/telugu-movies-{year}' }}
+          MOVIERULZ_URL: ${{ vars.MOVIERULZ_URL || 'https://www.5movierulz.diamonds/category/telugu-featured' }}
+          MOVIERULZ_MAX_PAGES: ${{ vars.MOVIERULZ_MAX_PAGES || '5' }}
           PREFERRED_PRE_SOURCES: ${{ vars.PREFERRED_PRE_SOURCES || 'tamilmv' }}
           STREAM_PRIORITY_MODE: ${{ vars.STREAM_PRIORITY_MODE || 'health' }}
           ADDON_PREFERRED_RESOLUTIONS: ${{ vars.ADDON_PREFERRED_RESOLUTIONS || '1080p,720p' }}

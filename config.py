@@ -44,8 +44,9 @@ class Settings(BaseModel):
     sources: tuple[str, ...] = Field(default=("tamilmv", "movierulz"))
     tamilmv_url: str = Field(default="")
     movierulz_url: str = Field(
-        default="https://www.5movierulz.diamonds/category/telugu-movies-{year}"
+        default="https://www.5movierulz.diamonds/category/telugu-featured"
     )
+    movierulz_max_pages: int = Field(default=5, ge=1, le=50)
     preferred_pre_sources: tuple[str, ...] = Field(default=("tamilmv",))
     stream_priority_mode: str = Field(default="health")
     check_magnet_health: bool = Field(default=True)
@@ -145,8 +146,9 @@ def load_settings(env_file: Path | None = None) -> Settings:
         tamilmv_url=os.getenv("TAMILMV_URL", ""),
         movierulz_url=os.getenv(
             "MOVIERULZ_URL",
-            "https://www.5movierulz.diamonds/category/telugu-movies-{year}",
+            "https://www.5movierulz.diamonds/category/telugu-featured",
         ),
+        movierulz_max_pages=int(os.getenv("MOVIERULZ_MAX_PAGES", "5")),
         preferred_pre_sources=os.getenv("PREFERRED_PRE_SOURCES", "tamilmv"),
         stream_priority_mode=os.getenv("STREAM_PRIORITY_MODE", "health"),
         check_magnet_health=os.getenv("CHECK_MAGNET_HEALTH", "true").strip().lower() in {"1", "true", "yes", "on"},
