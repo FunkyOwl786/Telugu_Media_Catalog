@@ -471,3 +471,140 @@ def test_export_static_site_and_cli(tmp_path: Path, monkeypatch) -> None:
     monkeypatch.setenv("LOGOS_DIR", str(tmp_path / "logos_assets"))
     assert cli_main(["--export-static", "--out-dir", str(cli_out), "--public-base-url", base_url]) == 0
     assert (cli_out / "manifest.json").exists()
+
+
+def test_metadata_rejects_mismatched_title_like_mahasakthi_vs_parasakthi(
+    tmp_path: Path, monkeypatch
+) -> None:
+    from utils.normalize import score_title_match
+
+    monkeypatch.setenv("TMDB_API_KEY", "tmdb-test")
+    monkeypatch.setenv("TVDB_API_KEY", "tvdb-test")
+
+    assert score_title_match("Mahasakthi", ["பராசக்தி", "Parasakthi"])[0] is False
+    assert score_title_match("HIT 4", ["HIT 3"])[0] is False
+    assert score_title_match("Spider-Man: Brand New Day", ["Spider Man: Brand New Day"]) == (True, 1.0)
+
+    cache_file = tmp_path / "cache.json"
+    mock_session = MagicMock()
+
+    # TVDB returns Parasakthi (363998) for Mahasakthi query -> must reject and return None.
+    tvdb_login = MagicMock()
+    tvdb_login.json.return_value = {"data": {"token": "jwt"}}
+    tvdb_search = MagicMock()
+    tvdb_search.json.return_value = {
+        "data": [
+            {
+                "tvdb_id": "movie-363998",
+                "name": "பராசக்தி",
+                "year": "2026",
+                "primary_language": "tam",
+                "translations": {"eng": "Parasakthi", "tam": "பராசக்தி"},
+                "image_url": "https://artworks.thetvdb.com/banners/v4/movie/363998/posters/679a12bc9a9ba.jpg",
+            }
+        ]
+    }
+    # TMDB has wrong result at index 0 and matching Telugu result at index 1 -> picks index 1.
+    tmdb_search = MagicMock()
+    tmdb_search.json.return_value = {
+        "results": [
+            {
+                "id": 111,
+                "title": "Parasakthi",
+                "original_title": "Parasakthi",
+                "original_language": "ta",
+                "release_date": "2026-01-10",
+                "popularity": 99.0,
+                "poster_path": "/wrong.jpg",
+            },
+            {
+                "id": 222,
+                "title": "Mahasakthi",
+                "original_title": "Mahasakthi",
+                "original_language": "te",
+                "release_date": "2026-11-06",
+                "popularity": 12.0,
+                "poster_path": "/right.jpg",
+            },
+        ]
+    }
+    tmdb_details = MagicMock()
+    tmdb_details.json.return_value = {
+        "backdrop_path": "/bg.jpg",
+        "genres": [{"name": "Fantasy"}],
+        "credits": {"crew": []},
+        "watch/providers": {"results": {}},
+    }
+
+    mock_session.post.return_value = tvdb_login
+    mock_session.get.side_effect = [tvdb_search, tmdb_search, tmdb_details]
+
+    tvdb = TvdbClient(cache_file=cache_file, session=mock_session)
+    assert tvdb.lookup("Mahasakthi", 2026, MediaType.MOVIE) is None
+
+    tmdb = TmdbClient(cache_file=cache_file, session=mock_session)
+    tmdb_res = tmdb.lookup("Mahasakthi", 2026, MediaType.MOVIE)
+    assert tmdb_res is not None
+    assert tmdb_res.tmdb_id == 222
+    assert tmdb_res.poster_url == "https://image.tmdb.org/t/p/w500/right.jpg"
+
+
+def test_tmdb_series_prefers_bigg_boss_telugu_over_tamil_2026(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setenv("TMDB_API_KEY", "tmdb-test")
+    cache_file = tmp_path / "cache.json"
+    mock_session = MagicMock()
+
+    # Year-filtered search (first_air_date_year=2026) only finds Tamil 2026 Bigg Boss.
+    filtered_search = MagicMock()
+    filtered_search.json.return_value = {
+        "results": [
+            {
+                "id": 331758,
+                "name": "Bigg Boss The Common Man",
+                "original_name": "Bigg Boss",
+                "original_language": "ta",
+                "first_air_date": "2026-08-16",
+                "popularity": 1.6,
+                "poster_path": "/tamil_bb.jpg",
+            }
+        ]
+    }
+    # Un-filtered fallback finds original Telugu series (2017).
+    unfiltered_search = MagicMock()
+    unfiltered_search.json.return_value = {
+        "results": [
+            {
+                "id": 11436,
+                "name": "Bigg Boss",
+                "original_name": "Bigg Boss",
+                "original_language": "hi",
+                "first_air_date": "2006-11-03",
+                "popularity": 8.0,
+                "poster_path": "/hindi_bb.jpg",
+            },
+            {
+                "id": 73085,
+                "name": "Bigg Boss Telugu",
+                "original_name": "బిగ్ బాస్",
+                "original_language": "te",
+                "first_air_date": "2017-07-16",
+                "popularity": 4.8,
+                "poster_path": "/telugu_bb.jpg",
+            },
+        ]
+    }
+    details_resp = MagicMock()
+    details_resp.json.return_value = {
+        "backdrop_path": "/bb_bg.jpg",
+        "genres": [{"name": "Reality"}],
+        "credits": {"crew": []},
+        "watch/providers": {"results": {"IN": {"flatrate": [{"provider_name": "JioHotstar"}]}}},
+    }
+
+    mock_session.get.side_effect = [filtered_search, unfiltered_search, details_resp]
+    tmdb = TmdbClient(cache_file=cache_file, session=mock_session)
+    res = tmdb.lookup("BIGG BOSS", 2026, MediaType.SERIES)
+    assert res is not None
+    assert res.tmdb_id == 73085
+    assert res.poster_url == "https://image.tmdb.org/t/p/w500/telugu_bb.jpg"
+    assert res.streaming_provider == "JioHotstar"

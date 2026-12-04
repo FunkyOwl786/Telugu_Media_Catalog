@@ -12,7 +12,7 @@ import requests
 from models.stream import MediaType
 from utils.helpers import read_json_file, write_json_file
 from utils.logger import get_logger
-from utils.normalize import normalize_title_key
+from utils.normalize import normalize_title_key, score_title_match
 
 logger = get_logger("metadata.tvdb")
 
@@ -27,6 +27,49 @@ class TvdbMetadata:
     tvdb_score: float | None = None
     poster_url: str | None = None
     overview: str | None = None
+
+
+def _extract_tvdb_candidate_titles(item: dict[str, Any]) -> list[str]:
+    """Collect primary name, translations, and aliases from a TVDB search entry."""
+    titles: list[str] = []
+    if item.get("name"):
+        titles.append(str(item["name"]).strip())
+    translations = item.get("translations")
+    if isinstance(translations, dict):
+        for val in translations.values():
+            if val:
+                titles.append(str(val).strip())
+    aliases = item.get("aliases")
+    if isinstance(aliases, list):
+        for alias in aliases:
+            if isinstance(alias, str) and alias.strip():
+                titles.append(alias.strip())
+            elif isinstance(alias, dict) and alias.get("name"):
+                titles.append(str(alias["name"]).strip())
+    return titles
+
+
+def _pick_best_tvdb_result(
+    results: list[dict[str, Any]],
+    query_title: str,
+    year: int | None,
+) -> dict[str, Any] | None:
+    """Select the best TVDB search candidate whose title matches query_title."""
+    best: tuple[tuple[float, int, int, int], dict[str, Any]] | None = None
+    for idx, item in enumerate(results):
+        cand_titles = _extract_tvdb_candidate_titles(item)
+        matched, score = score_title_match(query_title, cand_titles)
+        if not matched:
+            continue
+
+        raw_year = str(item.get("year") or "").strip()
+        year_match = 1 if (year is not None and raw_year == str(year)) else 0
+        is_telugu = 1 if str(item.get("primary_language") or "").lower() == "tel" else 0
+        rank_key = (round(score, 4), year_match, is_telugu, -idx)
+        if best is None or rank_key > best[0]:
+            best = (rank_key, item)
+
+    return best[1] if best is not None else None
 
 
 class TvdbClient:
@@ -132,7 +175,13 @@ class TvdbClient:
             write_json_file(self.cache_file, cache)
             return None
 
-        top = results[0]
+        top = _pick_best_tvdb_result(results, title, year)
+        if top is None:
+            logger.debug("TVDB search rejected mismatched candidates for %r (%s)", title, year)
+            tvdb_cache[cache_key] = None
+            write_json_file(self.cache_file, cache)
+            return None
+
         raw_id = top.get("tvdb_id") or top.get("id")
         if raw_id is None:
             return None
@@ -153,10 +202,14 @@ class TvdbClient:
                 logger.debug("TVDB detail score fetch failed for %s/%s: %s", detail_path, numeric_id, exc)
         score = float(raw_score) if raw_score is not None else None
 
+        raw_image = top.get("image_url") or None
+        poster_url = (
+            raw_image if raw_image and "/missing/" not in str(raw_image).lower() else None
+        )
         metadata = TvdbMetadata(
             tvdb_id=numeric_id,
             tvdb_score=score,
-            poster_url=top.get("image_url") or None,
+            poster_url=poster_url,
             overview=top.get("overview") or None,
         )
         tvdb_cache[cache_key] = {

@@ -12,7 +12,7 @@ import requests
 from models.stream import MediaType
 from utils.helpers import read_json_file, write_json_file
 from utils.logger import get_logger
-from utils.normalize import normalize_title_key
+from utils.normalize import normalize_title_key, score_title_match
 
 logger = get_logger("metadata.tmdb")
 
@@ -131,6 +131,41 @@ class TrendingEntry:
     tmdb_id: int
     title: str
     popularity: float
+
+
+def _pick_best_tmdb_result(
+    results: list[dict[str, Any]],
+    query_title: str,
+    year: int | None,
+    kind: str,
+) -> dict[str, Any] | None:
+    """Select the highest-scoring TMDB candidate that validly matches query_title."""
+    best: tuple[tuple[int, float, int, float, int], dict[str, Any]] | None = None
+    date_field = "first_air_date" if kind == "tv" else "release_date"
+
+    for idx, item in enumerate(results):
+        cand_titles = [
+            str(item.get(field)).strip()
+            for field in ("title", "original_title", "name", "original_name")
+            if item.get(field)
+        ]
+        is_telugu = 1 if str(item.get("original_language") or "").lower() == "te" else 0
+        matched, score = score_title_match(query_title, cand_titles)
+        if not matched and is_telugu:
+            # Handle regional TMDB titles like "Bigg Boss Telugu" when catalog title is "BIGG BOSS".
+            matched, score = score_title_match(f"{query_title} telugu", cand_titles, min_ratio=0.90)
+        if not matched:
+            continue
+
+        raw_date = str(item.get(date_field) or "")
+        year_match = 1 if (year is not None and raw_date.startswith(str(year))) else 0
+        popularity = float(item.get("popularity") or 0.0)
+        # Prefer Telugu originals above other-language homonyms (e.g. Tamil Bigg Boss).
+        rank_key = (is_telugu, round(score, 4), year_match, popularity, -idx)
+        if best is None or rank_key > best[0]:
+            best = (rank_key, item)
+
+    return best[1] if best is not None else None
 
 
 class TmdbClient:
@@ -265,12 +300,44 @@ class TmdbClient:
             logger.debug("TMDB lookup failed for %r (%s): %s", title, year, exc)
             return None
 
+        if media_type == MediaType.SERIES and year is not None:
+            initial_pick = _pick_best_tmdb_result(results, title, year, kind)
+            has_labeled_non_telugu = (
+                initial_pick is None
+                or (
+                    initial_pick.get("original_language") is not None
+                    and str(initial_pick.get("original_language")).lower() != "te"
+                )
+            )
+            if has_labeled_non_telugu:
+                # Ongoing multi-season shows (e.g. Bigg Boss Telugu 2017, Gullak 2019) fail first_air_date_year=2026.
+                fallback_params, fallback_headers = self._auth_kwargs({"query": title})
+                try:
+                    fb_resp = self.session.get(
+                        f"{TMDB_API_BASE}/search/{kind}",
+                        params=fallback_params,
+                        headers=fallback_headers,
+                        timeout=self.timeout,
+                    )
+                    fb_resp.raise_for_status()
+                    fb_results = fb_resp.json().get("results") or []
+                    if fb_results:
+                        seen_ids = {r.get("id") for r in results}
+                        results = results + [r for r in fb_results if r.get("id") not in seen_ids]
+                except Exception as exc:
+                    logger.debug("TMDB series un-filtered fallback failed for %r: %s", title, exc)
+
         if not results:
             tmdb_cache[cache_key] = None
             write_json_file(self.cache_file, cache)
             return None
 
-        top = results[0]
+        top = _pick_best_tmdb_result(results, title, year, kind)
+        if top is None:
+            logger.debug("TMDB search rejected mismatched candidates for %r (%s)", title, year)
+            tmdb_cache[cache_key] = None
+            write_json_file(self.cache_file, cache)
+            return None
         tmdb_id = int(top["id"])
         poster_path = top.get("poster_path")
         backdrop_path = top.get("backdrop_path")
