@@ -63,6 +63,7 @@ jobs:
           PREFERRED_PRE_SOURCES: ${{ vars.PREFERRED_PRE_SOURCES || 'tamilmv' }}
           STREAM_PRIORITY_MODE: ${{ vars.STREAM_PRIORITY_MODE || 'health' }}
           ADDON_PREFERRED_RESOLUTIONS: ${{ vars.ADDON_PREFERRED_RESOLUTIONS || '1080p,720p' }}
+          ADDON_MAX_STREAMS: ${{ vars.ADDON_MAX_STREAMS || '0' }}
           POSTER_OVERLAY: ${{ vars.POSTER_OVERLAY || 'true' }}
         run: |
           python main.py --recent || echo "::warning::Scrape step reported errors; continuing static export from stored database."

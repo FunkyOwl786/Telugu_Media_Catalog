@@ -82,7 +82,7 @@ CREATE TABLE IF NOT EXISTS streams (
     leechers INTEGER DEFAULT 0,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL,
-    UNIQUE (media_type, media_id, resolution)
+    UNIQUE (media_type, media_id, magnet)
 );
 
 CREATE TABLE IF NOT EXISTS processed_topics (

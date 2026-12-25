@@ -117,3 +117,16 @@ def test_magnet_selection_prefers_x265_and_orders_resolutions() -> None:
     ]
     # Ensure 1080p x264 (AVC) was discarded in favor of HEVC (x265)
     assert selected[0].magnet.endswith("3333333333333333333333333333333333333333")
+
+    all_versions = select_magnets(
+        raw,
+        source_url="https://example.com/topic/1",
+        is_series=False,
+        keep_all_versions=True,
+    )
+    assert [(m.resolution, m.codec) for m in all_versions] == [
+        (Resolution.FHD_1080P, Codec.X265),
+        (Resolution.FHD_1080P, Codec.X264),
+        (Resolution.UHD_2160P, Codec.X265),
+        (Resolution.HD_720P, Codec.X264),
+    ]

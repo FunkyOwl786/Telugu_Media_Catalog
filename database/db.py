@@ -91,7 +91,7 @@ CREATE TABLE IF NOT EXISTS streams (
     leechers INTEGER DEFAULT 0,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL,
-    UNIQUE (media_type, media_id, resolution)
+    UNIQUE (media_type, media_id, magnet)
 );
 
 CREATE TABLE IF NOT EXISTS processed_topics (
@@ -177,6 +177,53 @@ class DatabaseManager:
                     conn.execute(f"ALTER TABLE streams ADD COLUMN {col_name} {col_type}")
 
             self._migrate_unique_director_constraint(conn)
+            self._migrate_streams_unique_magnet(conn)
+
+    def _migrate_streams_unique_magnet(self, conn: sqlite3.Connection) -> None:
+        """Upgrade legacy streams UNIQUE(media_type, media_id, resolution) to allow multiple versions."""
+        row = conn.execute(
+            "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'streams'"
+        ).fetchone()
+        ddl = (row["sql"] or "") if row else ""
+        if (
+            "UNIQUE (media_type, media_id, resolution)" not in ddl
+            and "UNIQUE(media_type, media_id, resolution)" not in ddl
+        ):
+            return
+
+        cols = [
+            "id", "media_type", "media_id", "resolution", "codec", "magnet", "source_url",
+            "source_name", "source_priority", "seeders", "leechers", "created_at", "updated_at",
+        ]
+        col_list = ", ".join(cols)
+        conn.execute("PRAGMA foreign_keys = OFF;")
+        conn.execute(
+            """
+            CREATE TABLE streams_new (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                media_type TEXT NOT NULL CHECK (media_type IN ('movie', 'series', 'episode')),
+                media_id INTEGER NOT NULL,
+                resolution TEXT NOT NULL CHECK (resolution IN ('2160p', '1080p', '720p')),
+                codec TEXT NOT NULL CHECK (codec IN ('x265', 'x264')),
+                magnet TEXT NOT NULL,
+                source_url TEXT NOT NULL,
+                source_name TEXT DEFAULT 'tamilmv',
+                source_priority INTEGER DEFAULT 1,
+                seeders INTEGER DEFAULT 0,
+                leechers INTEGER DEFAULT 0,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                UNIQUE (media_type, media_id, magnet)
+            )
+            """
+        )
+        conn.execute(f"INSERT OR IGNORE INTO streams_new ({col_list}) SELECT {col_list} FROM streams")
+        conn.execute("DROP TABLE streams")
+        conn.execute("ALTER TABLE streams_new RENAME TO streams")
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_streams_lookup ON streams (media_type, media_id, resolution)"
+        )
+        conn.execute("PRAGMA foreign_keys = ON;")
 
     def _migrate_unique_director_constraint(self, conn: sqlite3.Connection) -> None:
         """Upgrade legacy UNIQUE(title, year) tables to UNIQUE(title, year, director)."""

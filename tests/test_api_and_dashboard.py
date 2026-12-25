@@ -274,11 +274,13 @@ def test_fastapi_stremio_endpoints_and_catalog_views(tmp_path: Path) -> None:
     unrated_meta = client.get("/meta/movie/MOV0003.json").json()["meta"]
     assert "imdbRating" not in unrated_meta
 
-    # Episode 6 has 1080p + 720p -> returns ONLY 1080p
+    # Episode 6 has 1080p + 720p -> returns BOTH streams by default (addon_max_streams=0)
     stream_ep6 = client.get("/stream/series/SER0001:3:6.json")
     assert stream_ep6.status_code == 200
-    assert len(stream_ep6.json()["streams"]) == 1
-    assert stream_ep6.json()["streams"][0]["name"] == "TeluguCatalog\n1080p"
+    assert [s["name"] for s in stream_ep6.json()["streams"]] == [
+        "TeluguCatalog\n1080p",
+        "TeluguCatalog\n720p",
+    ]
     assert stream_ep6.json()["streams"][0]["infoHash"] == "fedcba0987654321fedcba0987654321fedcba09"
 
     # Episode 5 has only 720p -> falls back to single 720p stream
@@ -608,3 +610,66 @@ def test_tmdb_series_prefers_bigg_boss_telugu_over_tamil_2026(tmp_path: Path, mo
     assert res.tmdb_id == 73085
     assert res.poster_url == "https://image.tmdb.org/t/p/w500/telugu_bb.jpg"
     assert res.streaming_provider == "JioHotstar"
+
+
+def test_showcases_all_1080p_and_720p_versions_on_screen(tmp_path: Path) -> None:
+    db_path = tmp_path / "multi_streams.db"
+    db = DatabaseManager(db_path)
+    movies = MovieRepository(db)
+    streams = StreamRepository(db)
+
+    movie, _ = movies.upsert(MovieCreate(title="MultiRip Film", year=2026, status=MediaStatus.RELEASED))
+    streams.upsert(
+        StreamCreate(
+            media_type=MediaType.MOVIE,
+            media_id=movie.id,
+            resolution=Resolution.FHD_1080P,
+            codec=Codec.X264,
+            magnet="magnet:?xt=urn:btih:aaaa1111aaaa1111aaaa1111aaaa1111aaaa1111&dn=MultiRip.1080p.AVC.mkv&xl=3221225472",
+            source_url="https://site1.example/1",
+            source_name="tamilmv",
+            seeders=40,
+        ),
+        keep_all_versions=True,
+    )
+    streams.upsert(
+        StreamCreate(
+            media_type=MediaType.MOVIE,
+            media_id=movie.id,
+            resolution=Resolution.FHD_1080P,
+            codec=Codec.X265,
+            magnet="magnet:?xt=urn:btih:bbbb2222bbbb2222bbbb2222bbbb2222bbbb2222&dn=MultiRip.1080p.HEVC.mkv&xl=2147483648",
+            source_url="https://site2.example/2",
+            source_name="movierulz",
+            seeders=250,
+        ),
+        keep_all_versions=True,
+    )
+    streams.upsert(
+        StreamCreate(
+            media_type=MediaType.MOVIE,
+            media_id=movie.id,
+            resolution=Resolution.HD_720P,
+            codec=Codec.X264,
+            magnet="magnet:?xt=urn:btih:cccc3333cccc3333cccc3333cccc3333cccc3333&dn=MultiRip.720p.mkv&xl=1073741824",
+            source_url="https://site1.example/1",
+            source_name="tamilmv",
+            seeders=90,
+        ),
+        keep_all_versions=True,
+    )
+
+    settings = Settings(db_path=db_path, log_dir=tmp_path / "logs", addon_max_streams=0)
+    client = TestClient(create_app(settings))
+    resp = client.get(f"/stream/movie/{movie.catalog_id}.json")
+    assert resp.status_code == 200
+    items = resp.json()["streams"]
+    assert len(items) == 3
+    assert [s["name"] for s in items] == [
+        "TeluguCatalog\n1080p",
+        "TeluguCatalog\n1080p",
+        "TeluguCatalog\n720p",
+    ]
+    assert "1080p | x265 | 2.0 GB | 👤 250 | movierulz" in items[0]["title"]
+    assert "1080p | x264 | 3.0 GB | 👤 40 | tamilmv" in items[1]["title"]
+    assert "720p | x264 | 1.0 GB | 👤 90 | tamilmv" in items[2]["title"]

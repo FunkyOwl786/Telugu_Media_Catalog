@@ -238,3 +238,45 @@ def test_stream_prefers_healthier_magnet_when_seeders_higher(tmp_path: Path) -> 
     assert len(stored) == 1
     assert stored[0].magnet == "magnet:?xt=urn:btih:highseed"
     assert stored[0].seeders == 240
+
+
+def test_stream_keep_all_versions_stores_multiple_1080p_and_720p(tmp_path: Path) -> None:
+    db = DatabaseManager(tmp_path / "all_versions.db")
+    streams = StreamRepository(db)
+
+    for codec, magnet_hash, src, seeders in (
+        (Codec.X264, "aaaa", "tamilmv", 30),
+        (Codec.X265, "bbbb", "movierulz", 150),
+    ):
+        streams.upsert(
+            StreamCreate(
+                media_type=MediaType.MOVIE,
+                media_id=1,
+                resolution=Resolution.FHD_1080P,
+                codec=codec,
+                magnet=f"magnet:?xt=urn:btih:{magnet_hash}",
+                source_url=f"https://{src}.example/1",
+                source_name=src,
+                seeders=seeders,
+            ),
+            keep_all_versions=True,
+        )
+
+    # Updating same infohash updates seeders rather than duplicating rows.
+    streams.upsert(
+        StreamCreate(
+            media_type=MediaType.MOVIE,
+            media_id=1,
+            resolution=Resolution.FHD_1080P,
+            codec=Codec.X264,
+            magnet="magnet:?xt=urn:btih:aaaa",
+            source_url="https://tamilmv.example/1",
+            source_name="tamilmv",
+            seeders=80,
+        ),
+        keep_all_versions=True,
+    )
+
+    stored = streams.list_for_media(MediaType.MOVIE, 1)
+    assert len(stored) == 2
+    assert [(s.codec, s.seeders) for s in stored] == [(Codec.X265, 150), (Codec.X264, 80)]

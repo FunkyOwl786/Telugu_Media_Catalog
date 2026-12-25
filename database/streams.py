@@ -13,7 +13,7 @@ from models.stream import (
     Stream,
     StreamCreate,
 )
-from utils.helpers import utc_now_iso
+from utils.helpers import parse_magnet_infohash, utc_now_iso
 
 
 def _row_to_stream(row: sqlite3.Row) -> Stream:
@@ -77,7 +77,15 @@ class StreamRepository:
                 (media_type.value, media_id),
             ).fetchall()
         streams = [_row_to_stream(row) for row in rows]
-        streams.sort(key=lambda s: order_index.get(s.resolution.value, 999))
+        streams.sort(
+            key=lambda s: (
+                order_index.get(s.resolution.value, 999),
+                -s.seeders,
+                -_codec_rank(s.codec),
+                s.source_priority,
+                s.id,
+            )
+        )
         return streams
 
     def delete_for_media(self, media_type: MediaType, media_id: int) -> int:
@@ -127,32 +135,61 @@ class StreamRepository:
 
         return "FHD"
 
-    def upsert(self, payload: StreamCreate, priority_mode: str = "health") -> Stream:
-        """Insert or update the selected stream for a resolution using health/codec/source priority."""
+    def upsert(
+        self,
+        payload: StreamCreate,
+        priority_mode: str = "health",
+        *,
+        keep_all_versions: bool = False,
+    ) -> Stream:
+        """Insert or update stream(s).
+
+        When keep_all_versions is True, stores every distinct torrent (by infohash/magnet)
+        per resolution; when False, keeps one winning stream per resolution bucket.
+        """
         now = utc_now_iso()
         with self.db.connection() as conn:
-            existing = conn.execute(
-                """
-                SELECT * FROM streams
-                WHERE media_type = ? AND media_id = ? AND resolution = ?
-                """,
-                (payload.media_type.value, payload.media_id, payload.resolution.value),
-            ).fetchone()
+            if keep_all_versions:
+                incoming_hash = parse_magnet_infohash(payload.magnet)
+                candidates = conn.execute(
+                    """
+                    SELECT * FROM streams
+                    WHERE media_type = ? AND media_id = ?
+                    """,
+                    (payload.media_type.value, payload.media_id),
+                ).fetchall()
+                existing = None
+                for row in candidates:
+                    if row["magnet"] == payload.magnet:
+                        existing = row
+                        break
+                    if incoming_hash and parse_magnet_infohash(row["magnet"]) == incoming_hash:
+                        existing = row
+                        break
+            else:
+                existing = conn.execute(
+                    """
+                    SELECT * FROM streams
+                    WHERE media_type = ? AND media_id = ? AND resolution = ?
+                    """,
+                    (payload.media_type.value, payload.media_id, payload.resolution.value),
+                ).fetchone()
 
             if existing is not None:
-                existing_codec = Codec(existing["codec"])
-                existing_seeders = existing["seeders"] if existing["seeders"] is not None else 0
-                existing_priority = (
-                    existing["source_priority"] if existing["source_priority"] is not None else 1
-                )
-                if not _should_replace_stream(
-                    existing_codec,
-                    existing_seeders,
-                    existing_priority,
-                    payload,
-                    priority_mode=priority_mode,
-                ):
-                    return _row_to_stream(existing)
+                if not keep_all_versions:
+                    existing_codec = Codec(existing["codec"])
+                    existing_seeders = existing["seeders"] if existing["seeders"] is not None else 0
+                    existing_priority = (
+                        existing["source_priority"] if existing["source_priority"] is not None else 1
+                    )
+                    if not _should_replace_stream(
+                        existing_codec,
+                        existing_seeders,
+                        existing_priority,
+                        payload,
+                        priority_mode=priority_mode,
+                    ):
+                        return _row_to_stream(existing)
 
                 conn.execute(
                     """

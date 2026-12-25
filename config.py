@@ -37,7 +37,7 @@ class Settings(BaseModel):
     recent_days: int = Field(default=7, ge=1, le=365)
     catalog_page_size: int = Field(default=100, ge=1, le=500)
     addon_preferred_resolutions: tuple[str, ...] = Field(default=("1080p", "720p"))
-    addon_max_streams: int = Field(default=1, ge=0)
+    addon_max_streams: int = Field(default=0, ge=0)
     poster_overlay: bool = Field(default=True)
     poster_cache_dir: Path = Field(default=BASE_DIR / "data" / "posters_cache")
     logos_dir: Path = Field(default=BASE_DIR / "assets" / "logos")
@@ -138,7 +138,7 @@ def load_settings(env_file: Path | None = None) -> Settings:
         recent_days=int(os.getenv("RECENT_DAYS", "7")),
         catalog_page_size=int(os.getenv("CATALOG_PAGE_SIZE", "100")),
         addon_preferred_resolutions=os.getenv("ADDON_PREFERRED_RESOLUTIONS", "1080p,720p"),
-        addon_max_streams=int(os.getenv("ADDON_MAX_STREAMS", "1")),
+        addon_max_streams=int(os.getenv("ADDON_MAX_STREAMS", "0")),
         poster_overlay=os.getenv("POSTER_OVERLAY", "true").strip().lower() in {"1", "true", "yes", "on"},
         poster_cache_dir=os.getenv("POSTER_CACHE_DIR", "data/posters_cache"),
         logos_dir=os.getenv("LOGOS_DIR", "assets/logos"),

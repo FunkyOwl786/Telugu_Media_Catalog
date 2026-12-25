@@ -11,8 +11,13 @@ from database.episodes import EpisodeRepository
 from database.movies import MovieRepository
 from database.series import SeriesRepository
 from database.streams import StreamRepository
-from models.stream import RESOLUTION_DISPLAY_LABELS, MediaType, Stream
-from utils.helpers import parse_magnet_dn, parse_magnet_infohash, parse_magnet_trackers
+from models.stream import RESOLUTION_DISPLAY_LABELS, Codec, MediaType, Stream
+from utils.helpers import (
+    parse_magnet_dn,
+    parse_magnet_infohash,
+    parse_magnet_size,
+    parse_magnet_trackers,
+)
 
 router = APIRouter(tags=["stream"])
 
@@ -22,10 +27,18 @@ def _select_addon_streams(
     preferred_resolutions: tuple[str, ...],
     max_streams: int,
 ) -> list[Stream]:
-    """Filter and prioritize streams according to addon configuration (default: 1080p else 720p)."""
+    """Filter and prioritize streams according to addon configuration (default: all 1080p & 720p)."""
     rank = {res: idx for idx, res in enumerate(preferred_resolutions)}
     eligible = [s for s in streams if s.resolution.value in rank]
-    eligible.sort(key=lambda s: rank[s.resolution.value])
+    eligible.sort(
+        key=lambda s: (
+            rank[s.resolution.value],
+            -s.seeders,
+            -(2 if s.codec == Codec.X265 else 1),
+            s.source_priority,
+            s.id,
+        )
+    )
     if max_streams > 0:
         return eligible[:max_streams]
     return eligible
@@ -36,9 +49,14 @@ def _stream_to_stremio(stream: Stream) -> dict[str, Any]:
     res_label = RESOLUTION_DISPLAY_LABELS.get(stream.resolution.value, stream.resolution.value)
     info_hash = parse_magnet_infohash(stream.magnet)
     filename = parse_magnet_dn(stream.magnet)
+    size_label = parse_magnet_size(stream.magnet)
     summary_parts = [stream.resolution.value, stream.codec.value]
+    if size_label:
+        summary_parts.append(size_label)
     if stream.seeders > 0:
         summary_parts.append(f"👤 {stream.seeders}")
+    if stream.source_name:
+        summary_parts.append(stream.source_name)
     title_lines = [" | ".join(summary_parts)]
     if filename:
         title_lines.append(filename)
@@ -66,7 +84,7 @@ def build_stream_payload(
 ) -> dict[str, Any]:
     """Build /stream/{type}/{id}.json payload for live API or static export."""
     preferred = getattr(settings, "addon_preferred_resolutions", ("1080p", "720p"))
-    max_streams = getattr(settings, "addon_max_streams", 1)
+    max_streams = getattr(settings, "addon_max_streams", 0)
     stream_repo = StreamRepository(db_manager)
 
     if media_type == "movie":

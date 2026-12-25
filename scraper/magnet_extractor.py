@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from typing import Any
 
 from models.stream import RESOLUTION_DISPLAY_ORDER, Codec, Resolution
 from scraper.detail_page import RawMagnetLink
 from scraper.parser import extract_episodes
+from utils.helpers import parse_magnet_infohash
 from utils.normalize import detect_resolution, normalize_codec
 
 
@@ -30,15 +32,16 @@ def select_magnets(
     raw_magnets: list[RawMagnetLink],
     source_url: str,
     is_series: bool = False,
+    *,
+    keep_all_versions: bool = False,
 ) -> list[SelectedMagnet]:
-    """Filter supported resolutions and keep x265 over x264 per resolution bucket.
+    """Filter supported resolutions and return selected magnets.
 
-    For movies, each resolution (1080p, 2160p, 720p) yields at most one SelectedMagnet.
-    For series, magnets are bucketed by (episodes_tuple, resolution) so multi-part
-    episode batches (e.g. EP 01-04 and EP 05-08) preserve their respective magnets
-    while still enforcing x265 > x264 per resolution for each batch.
+    When keep_all_versions is True, preserves all distinct torrent versions per
+    resolution (deduplicated by infohash/magnet) and sorts x265 before x264.
+    When False, keeps at most one magnet per bucket preferring x265 over x264.
     """
-    best_by_bucket: dict[tuple[tuple[tuple[int, int], ...], Resolution], SelectedMagnet] = {}
+    best_by_bucket: dict[tuple[Any, ...], SelectedMagnet] = {}
     order_index = {res: idx for idx, res in enumerate(RESOLUTION_DISPLAY_ORDER)}
 
     for raw in raw_magnets:
@@ -57,7 +60,6 @@ def select_magnets(
             eps = extract_episodes(raw.dn) or extract_episodes(raw.label)
             ep_scope = tuple(eps)
 
-        bucket_key = (ep_scope, resolution)
         candidate = SelectedMagnet(
             resolution=resolution,
             codec=codec,
@@ -66,10 +68,23 @@ def select_magnets(
             episodes=ep_scope,
         )
 
-        existing = best_by_bucket.get(bucket_key)
-        if existing is None or _codec_priority(candidate.codec) > _codec_priority(existing.codec):
-            best_by_bucket[bucket_key] = candidate
+        if keep_all_versions:
+            unique_token = parse_magnet_infohash(raw.magnet) or raw.magnet
+            bucket_key: tuple[Any, ...] = (ep_scope, resolution, unique_token)
+            if bucket_key not in best_by_bucket:
+                best_by_bucket[bucket_key] = candidate
+        else:
+            bucket_key = (ep_scope, resolution)
+            existing = best_by_bucket.get(bucket_key)
+            if existing is None or _codec_priority(candidate.codec) > _codec_priority(existing.codec):
+                best_by_bucket[bucket_key] = candidate
 
     selected = list(best_by_bucket.values())
-    selected.sort(key=lambda item: (item.episodes, order_index.get(item.resolution, 999)))
+    selected.sort(
+        key=lambda item: (
+            item.episodes,
+            order_index.get(item.resolution, 999),
+            -_codec_priority(item.codec),
+        )
+    )
     return selected

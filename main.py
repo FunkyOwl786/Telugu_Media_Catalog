@@ -235,6 +235,7 @@ class CatalogPipeline:
             raw_magnets=telugu_magnets,
             source_url=item.url,
             is_series=(parsed.media_type == MediaType.SERIES),
+            keep_all_versions=(self.settings.addon_max_streams == 0),
         )
         if not selected_magnets:
             self.logger.warning("No valid magnets found for %s: %s", item.scoped_topic_id, raw_title)
@@ -333,6 +334,7 @@ class CatalogPipeline:
                     leechers=leechers,
                 ),
                 priority_mode=self.settings.stream_priority_mode,
+                keep_all_versions=(self.settings.addon_max_streams == 0),
             )
         report.movies_updated.append(movie.id)
 
@@ -408,6 +410,7 @@ class CatalogPipeline:
                         leechers=leechers,
                     ),
                     priority_mode=self.settings.stream_priority_mode,
+                    keep_all_versions=(self.settings.addon_max_streams == 0),
                 )
         report.series_updated.append(series.id)
 
