@@ -13,11 +13,11 @@ from database.series import SeriesRepository
 from database.streams import StreamRepository
 from models.stream import RESOLUTION_DISPLAY_LABELS, Codec, MediaType, Stream
 from utils.helpers import (
-    parse_magnet_dn,
     parse_magnet_infohash,
     parse_magnet_size,
     parse_magnet_trackers,
 )
+from utils.normalize import format_title_with_year
 
 router = APIRouter(tags=["stream"])
 
@@ -27,7 +27,7 @@ def _select_addon_streams(
     preferred_resolutions: tuple[str, ...],
     max_streams: int,
 ) -> list[Stream]:
-    """Filter and prioritize streams according to addon configuration (default: all 1080p & 720p)."""
+    """Return preferred resolutions ordered 1080p first (by seeders) then 720p (by seeders)."""
     rank = {res: idx for idx, res in enumerate(preferred_resolutions)}
     eligible = [s for s in streams if s.resolution.value in rank]
     eligible.sort(
@@ -44,22 +44,23 @@ def _select_addon_streams(
     return eligible
 
 
-def _stream_to_stremio(stream: Stream) -> dict[str, Any]:
-    """Convert internal Stream record to Stremio/Nuvio stream response object."""
+def _stream_to_stremio(stream: Stream, display_title: str) -> dict[str, Any]:
+    """Convert internal Stream record to clean Option-1 Stremio stream response object."""
     res_label = RESOLUTION_DISPLAY_LABELS.get(stream.resolution.value, stream.resolution.value)
     info_hash = parse_magnet_infohash(stream.magnet)
-    filename = parse_magnet_dn(stream.magnet)
     size_label = parse_magnet_size(stream.magnet)
-    summary_parts = [stream.resolution.value, stream.codec.value]
-    if size_label:
-        summary_parts.append(size_label)
+    res_line = (
+        f"📺 {stream.resolution.value} ({stream.codec.value}) - 💾 {size_label}"
+        if size_label
+        else f"📺 {stream.resolution.value} ({stream.codec.value})"
+    )
+    title_lines = [
+        f"🍿 {display_title}",
+        "🌐 Telugu",
+        res_line,
+    ]
     if stream.seeders > 0:
-        summary_parts.append(f"👤 {stream.seeders}")
-    if stream.source_name:
-        summary_parts.append(stream.source_name)
-    title_lines = [" | ".join(summary_parts)]
-    if filename:
-        title_lines.append(filename)
+        title_lines.append(f"👤 {stream.seeders}")
 
     payload: dict[str, Any] = {
         "name": f"TeluguCatalog\n{res_label}",
@@ -94,7 +95,8 @@ def build_stream_payload(
             raise HTTPException(status_code=404, detail=f"Movie not found: {item_id}")
         raw_streams = stream_repo.list_for_media(MediaType.MOVIE, movie.id)
         chosen = _select_addon_streams(raw_streams, preferred, max_streams)
-        return {"streams": [_stream_to_stremio(s) for s in chosen]}
+        display_title = format_title_with_year(movie.title, movie.year)
+        return {"streams": [_stream_to_stremio(s, display_title) for s in chosen]}
 
     if media_type == "series":
         parts = item_id.split(":")
@@ -117,11 +119,15 @@ def build_stream_payload(
                 return {"streams": []}
             raw_streams = stream_repo.list_for_media(MediaType.EPISODE, episode.id)
             chosen = _select_addon_streams(raw_streams, preferred, max_streams)
-            return {"streams": [_stream_to_stremio(s) for s in chosen]}
+            display_title = format_title_with_year(
+                f"{series.title} S{season:02d}E{episode_num:02d}", series.year
+            )
+            return {"streams": [_stream_to_stremio(s, display_title) for s in chosen]}
 
         raw_streams = stream_repo.list_for_media(MediaType.SERIES, series.id)
         chosen = _select_addon_streams(raw_streams, preferred, max_streams)
-        return {"streams": [_stream_to_stremio(s) for s in chosen]}
+        display_title = format_title_with_year(series.title, series.year)
+        return {"streams": [_stream_to_stremio(s, display_title) for s in chosen]}
 
     raise HTTPException(status_code=404, detail=f"Unsupported media type: {media_type}")
 

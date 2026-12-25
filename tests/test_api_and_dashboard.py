@@ -658,18 +658,38 @@ def test_showcases_all_1080p_and_720p_versions_on_screen(tmp_path: Path) -> None
         ),
         keep_all_versions=True,
     )
+    streams.upsert(
+        StreamCreate(
+            media_type=MediaType.MOVIE,
+            media_id=movie.id,
+            resolution=Resolution.HD_720P,
+            codec=Codec.X265,
+            magnet="magnet:?xt=urn:btih:dddd4444dddd4444dddd4444dddd4444dddd4444&dn=MultiRip.720p.HEVC.mkv&xl=838860800",
+            source_url="https://site2.example/2",
+            source_name="movierulz",
+            seeders=500,
+        ),
+        keep_all_versions=True,
+    )
 
     settings = Settings(db_path=db_path, log_dir=tmp_path / "logs", addon_max_streams=0)
     client = TestClient(create_app(settings))
     resp = client.get(f"/stream/movie/{movie.catalog_id}.json")
     assert resp.status_code == 200
     items = resp.json()["streams"]
-    assert len(items) == 3
+    assert len(items) == 4
+    # 1080p first (sorted desc by seeders), then 720p (sorted desc by seeders)
     assert [s["name"] for s in items] == [
         "TeluguCatalog\n1080p",
         "TeluguCatalog\n1080p",
         "TeluguCatalog\n720p",
+        "TeluguCatalog\n720p",
     ]
-    assert "1080p | x265 | 2.0 GB | 👤 250 | movierulz" in items[0]["title"]
-    assert "1080p | x264 | 3.0 GB | 👤 40 | tamilmv" in items[1]["title"]
-    assert "720p | x264 | 1.0 GB | 👤 90 | tamilmv" in items[2]["title"]
+    assert items[0]["title"] == "🍿 MultiRip Film (2026)\n🌐 Telugu\n📺 1080p (x265) - 💾 2.0 GB\n👤 250"
+    assert items[1]["title"] == "🍿 MultiRip Film (2026)\n🌐 Telugu\n📺 1080p (x264) - 💾 3.0 GB\n👤 40"
+    assert items[2]["title"] == "🍿 MultiRip Film (2026)\n🌐 Telugu\n📺 720p (x265) - 💾 800 MB\n👤 500"
+    assert items[3]["title"] == "🍿 MultiRip Film (2026)\n🌐 Telugu\n📺 720p (x264) - 💾 1.0 GB\n👤 90"
+    for item in items:
+        assert "movierulz" not in item["title"]
+        assert "tamilmv" not in item["title"]
+        assert ".mkv" not in item["title"]
