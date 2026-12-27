@@ -21,6 +21,17 @@ from utils.normalize import format_title_with_year
 
 router = APIRouter(tags=["stream"])
 
+_SOURCE_STAMPS: dict[str, str] = {
+    "movierulz": "Hyderabad",
+    "tamilmv": "Chennai",
+}
+
+
+def _format_source_stamp(source_name: str | None) -> str:
+    """Map internal source identifier to clean display city stamp."""
+    key = (source_name or "").strip().lower()
+    return _SOURCE_STAMPS.get(key, "")
+
 
 def _select_addon_streams(
     streams: list[Stream],
@@ -59,8 +70,14 @@ def _stream_to_stremio(stream: Stream, display_title: str) -> dict[str, Any]:
         "🌐 Telugu",
         res_line,
     ]
+    stamp = _format_source_stamp(stream.source_name)
+    footer_parts: list[str] = []
+    if stamp:
+        footer_parts.append(stamp)
     if stream.seeders > 0:
-        title_lines.append(f"👤 {stream.seeders}")
+        footer_parts.append(f"👤 {stream.seeders}")
+    if footer_parts:
+        title_lines.append(" ".join(footer_parts))
 
     payload: dict[str, Any] = {
         "name": f"TeluguCatalog\n{res_label}",

@@ -251,3 +251,69 @@ def test_movierulz_crawls_5_pages_across_domain_redirects() -> None:
         "https://www.5movierulz.newmirror/category/telugu-movies-2026/page/4",
         "https://www.5movierulz.newmirror/category/telugu-movies-2026/page/5",
     ]
+
+
+def test_dual_source_preserves_both_tamilmv_and_movierulz_links(tmp_path) -> None:
+    from config import Settings
+    from main import CatalogPipeline
+    from models.stream import MediaType
+    from scraper.detail_page import DetailPageData, RawMagnetLink
+    from scraper.sources.base import SourceItem
+
+    class FakeSource:
+        def __init__(self, name: str, priority: int, magnet_hash: str) -> None:
+            self.name = name
+            self.priority = priority
+            self.magnet_hash = magnet_hash
+
+        def fetch_listing(self, session, timeout):
+            return [
+                SourceItem(
+                    source_name=self.name,
+                    source_priority=self.priority,
+                    topic_id=f"{self.name}-1",
+                    scoped_topic_id=f"{self.name}:1",
+                    url=f"https://{self.name}.example/vrushakarma",
+                    section="recently_added",
+                    preview_title="Vrushakarma (2026) Telugu WEB-DL 1080p",
+                )
+            ]
+
+        def fetch_detail(self, session, url, timeout):
+            return DetailPageData(
+                url=url,
+                title="Vrushakarma (2026) Telugu WEB-DL 1080p",
+                post_text="Vrushakarma WEB-DL",
+                raw_magnets=[
+                    RawMagnetLink(
+                        magnet=f"magnet:?xt=urn:btih:{self.magnet_hash}&dn=Vrushakarma.1080p.x265.mkv",
+                        label="Vrushakarma 1080p x265",
+                        dn="Vrushakarma.1080p.x265.mkv",
+                    )
+                ],
+            )
+
+    settings = Settings(
+        db_path=tmp_path / "dual.db",
+        log_dir=tmp_path / "logs",
+        state_file=tmp_path / "state.json",
+        unresolved_file=tmp_path / "unresolved.json",
+        cache_file=tmp_path / "cache.json",
+        poster_cache_dir=tmp_path / "posters",
+        addon_max_streams=0,
+        check_magnet_health=False,
+        request_delay_seconds=0.0,
+    )
+    pipeline = CatalogPipeline(
+        settings,
+        sources=[
+            FakeSource("tamilmv", 1, "1111111111111111111111111111111111111111"),
+            FakeSource("movierulz", 2, "2222222222222222222222222222222222222222"),
+        ],
+    )
+    pipeline.run_once()
+
+    movies = pipeline.movies.list_all()
+    assert len(movies) == 1
+    stored_streams = pipeline.streams.list_for_media(MediaType.MOVIE, movies[0].id)
+    assert sorted(s.source_name for s in stored_streams) == ["movierulz", "tamilmv"]

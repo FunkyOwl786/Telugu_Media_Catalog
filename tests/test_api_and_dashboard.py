@@ -685,10 +685,10 @@ def test_showcases_all_1080p_and_720p_versions_on_screen(tmp_path: Path) -> None
         "TeluguCatalog\n720p",
         "TeluguCatalog\n720p",
     ]
-    assert items[0]["title"] == "🍿 MultiRip Film (2026)\n🌐 Telugu\n📺 1080p (x265) - 💾 2.0 GB\n👤 250"
-    assert items[1]["title"] == "🍿 MultiRip Film (2026)\n🌐 Telugu\n📺 1080p (x264) - 💾 3.0 GB\n👤 40"
-    assert items[2]["title"] == "🍿 MultiRip Film (2026)\n🌐 Telugu\n📺 720p (x265) - 💾 800 MB\n👤 500"
-    assert items[3]["title"] == "🍿 MultiRip Film (2026)\n🌐 Telugu\n📺 720p (x264) - 💾 1.0 GB\n👤 90"
+    assert items[0]["title"] == "🍿 MultiRip Film (2026)\n🌐 Telugu\n📺 1080p (x265) - 💾 2.0 GB\nHyderabad 👤 250"
+    assert items[1]["title"] == "🍿 MultiRip Film (2026)\n🌐 Telugu\n📺 1080p (x264) - 💾 3.0 GB\nChennai 👤 40"
+    assert items[2]["title"] == "🍿 MultiRip Film (2026)\n🌐 Telugu\n📺 720p (x265) - 💾 800 MB\nHyderabad 👤 500"
+    assert items[3]["title"] == "🍿 MultiRip Film (2026)\n🌐 Telugu\n📺 720p (x264) - 💾 1.0 GB\nChennai 👤 90"
     for item in items:
         assert "movierulz" not in item["title"]
         assert "tamilmv" not in item["title"]
