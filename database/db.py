@@ -322,3 +322,28 @@ class DatabaseManager:
                 "SELECT topic_id FROM processed_topics ORDER BY processed_at ASC"
             ).fetchall()
             return [str(row["topic_id"]) for row in rows]
+
+    def clear_skipped_pre_topics(self, allowed_sources: tuple[str, ...]) -> int:
+        """Delete stale 'skipped_pre_source' markers for sources now allowed to ingest PRE."""
+        with self.connection() as conn:
+            if not allowed_sources:
+                cursor = conn.execute(
+                    "DELETE FROM processed_topics WHERE outcome = 'skipped_pre_source'"
+                )
+                return cursor.rowcount
+            removed = 0
+            for src in allowed_sources:
+                key = src.strip().lower()
+                if not key:
+                    continue
+                if key == "tamilmv":
+                    cursor = conn.execute(
+                        "DELETE FROM processed_topics WHERE outcome = 'skipped_pre_source' AND (topic_id LIKE 'tamilmv:%' OR instr(topic_id, ':') = 0)"
+                    )
+                else:
+                    cursor = conn.execute(
+                        "DELETE FROM processed_topics WHERE outcome = 'skipped_pre_source' AND topic_id LIKE ?",
+                        (f"{key}:%",),
+                    )
+                removed += cursor.rowcount
+            return removed

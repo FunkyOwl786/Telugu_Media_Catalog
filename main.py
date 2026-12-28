@@ -531,6 +531,7 @@ class CatalogPipeline:
     def run_once(self, limit: int = 0) -> ScanReport:
         """Run a single incremental multi-source two-phase scan and return ScanReport."""
         report = ScanReport()
+        self.db.clear_skipped_pre_topics(self.settings.preferred_pre_sources)
         pending_pairs: list[tuple[BaseSource, SourceItem]] = []
 
         for source in self.sources:

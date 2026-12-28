@@ -47,7 +47,7 @@ class Settings(BaseModel):
         default="https://www.5movierulz.diamonds/category/telugu-featured"
     )
     movierulz_max_pages: int = Field(default=5, ge=1, le=50)
-    preferred_pre_sources: tuple[str, ...] = Field(default=("tamilmv",))
+    preferred_pre_sources: tuple[str, ...] = Field(default=("tamilmv", "movierulz"))
     stream_priority_mode: str = Field(default="health")
     check_magnet_health: bool = Field(default=True)
     tracker_scrape_timeout: float = Field(default=2.5, ge=0.5, le=15.0)
@@ -149,7 +149,7 @@ def load_settings(env_file: Path | None = None) -> Settings:
             "https://www.5movierulz.diamonds/category/telugu-featured",
         ),
         movierulz_max_pages=int(os.getenv("MOVIERULZ_MAX_PAGES", "5")),
-        preferred_pre_sources=os.getenv("PREFERRED_PRE_SOURCES", "tamilmv"),
+        preferred_pre_sources=os.getenv("PREFERRED_PRE_SOURCES", "tamilmv,movierulz"),
         stream_priority_mode=os.getenv("STREAM_PRIORITY_MODE", "health"),
         check_magnet_health=os.getenv("CHECK_MAGNET_HEALTH", "true").strip().lower() in {"1", "true", "yes", "on"},
         tracker_scrape_timeout=float(os.getenv("TRACKER_SCRAPE_TIMEOUT", "2.5")),
