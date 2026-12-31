@@ -14,6 +14,9 @@ class EpisodeCreate(BaseModel):
     season: int = Field(..., ge=1, le=99)
     episode: int = Field(..., ge=1, le=9999)
     title: str = Field(..., min_length=1)
+    thumbnail_url: str | None = None
+    overview: str | None = None
+    air_date: str | None = None
 
 
 class Episode(EpisodeCreate):

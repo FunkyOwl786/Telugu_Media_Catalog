@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from urllib.parse import urljoin
 
 import requests
 from bs4 import BeautifulSoup, Tag
@@ -32,6 +33,7 @@ class DetailPageData:
     post_text: str
     poster_url: str | None = None
     raw_magnets: list[RawMagnetLink] = field(default_factory=list)
+    torrent_urls: list[str] = field(default_factory=list)
 
 
 def _extract_magnet_label(anchor: Tag) -> str:
@@ -79,18 +81,26 @@ def parse_detail_page_html(html: str, url: str) -> DetailPageData:
 
     raw_magnets: list[RawMagnetLink] = []
     seen_magnets: set[str] = set()
+    torrent_urls: list[str] = []
+    seen_torrents: set[str] = set()
     search_root = post_container if post_container is not None else soup
 
     for anchor in search_root.find_all("a", href=True):
         href = anchor["href"].strip()
-        if not href.lower().startswith("magnet:?"):
+        lower_href = href.lower()
+        if lower_href.startswith("magnet:?"):
+            if href in seen_magnets:
+                continue
+            seen_magnets.add(href)
+            dn = clean_text(parse_magnet_dn(href))
+            label = _extract_magnet_label(anchor)
+            raw_magnets.append(RawMagnetLink(magnet=href, label=label, dn=dn))
             continue
-        if href in seen_magnets:
-            continue
-        seen_magnets.add(href)
-        dn = clean_text(parse_magnet_dn(href))
-        label = _extract_magnet_label(anchor)
-        raw_magnets.append(RawMagnetLink(magnet=href, label=label, dn=dn))
+        if "attachment.php" in lower_href or lower_href.endswith(".torrent"):
+            abs_url = urljoin(url, href)
+            if abs_url not in seen_torrents:
+                seen_torrents.add(abs_url)
+                torrent_urls.append(abs_url)
 
     return DetailPageData(
         url=url,
@@ -98,6 +108,7 @@ def parse_detail_page_html(html: str, url: str) -> DetailPageData:
         post_text=post_text,
         poster_url=poster_url,
         raw_magnets=raw_magnets,
+        torrent_urls=torrent_urls,
     )
 
 

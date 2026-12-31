@@ -90,16 +90,20 @@ def build_meta_payload(
             else format_display_title(series.title, series.year, series.status, include_status=True)
         )
         episodes = EpisodeRepository(db_manager).list_by_series(series.id)
-        videos = [
-            {
+        videos = []
+        for ep in episodes:
+            video: dict[str, Any] = {
                 "id": f"{series.catalog_id}:{ep.season}:{ep.episode}",
                 "title": ep.title,
                 "season": ep.season,
                 "episode": ep.episode,
-                "released": ep.created_at.isoformat(),
+                "released": f"{ep.air_date}T00:00:00Z" if ep.air_date else ep.created_at.isoformat(),
             }
-            for ep in episodes
-        ]
+            if ep.thumbnail_url:
+                video["thumbnail"] = ep.thumbnail_url
+            if ep.overview:
+                video["overview"] = ep.overview
+            videos.append(video)
         meta = {
             "id": series.catalog_id,
             "type": "series",

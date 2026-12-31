@@ -130,3 +130,54 @@ def test_magnet_selection_prefers_x265_and_orders_resolutions() -> None:
         (Resolution.UHD_2160P, Codec.X265),
         (Resolution.HD_720P, Codec.X264),
     ]
+
+
+def test_parse_torrent_bytes_preserves_pad_indices_and_detail_torrent_urls() -> None:
+    import hashlib
+
+    from scraper.detail_page import parse_detail_page_html
+    from utils.torrent_files import bencode_encode, match_episode_file, parse_torrent_bytes
+
+    info = {
+        "name": "Akka.2026.S01.1080p",
+        "files": [
+            {"length": 450_000_000, "path": ["Akka.S01E01.1080p.mkv"]},
+            {"length": 16_384, "path": [".pad", "16384"]},
+            {"length": 397_000_000, "path": ["Akka.S01E02.1080p.mkv"]},
+            {"length": 16_384, "path": [".pad", "16384"]},
+            {"length": 410_000_000, "path": ["Akka.S01E03.1080p.mkv"]},
+            {"length": 20_000_000, "path": ["Sample.S01E02.mkv"]},
+        ],
+    }
+    raw_info = bencode_encode(info)
+    expected_ih = hashlib.sha1(raw_info).hexdigest().lower()
+    raw_torrent = bencode_encode({"info": info})
+
+    parsed = parse_torrent_bytes(raw_torrent)
+    assert parsed is not None
+    ih, entries = parsed
+    assert ih == expected_ih
+    # .pad and <100MB sample skipped, while raw file_idx (0, 2, 4) is preserved!
+    assert [(e.file_idx, e.name, e.episodes) for e in entries] == [
+        (0, "Akka.S01E01.1080p.mkv", ((1, 1),)),
+        (2, "Akka.S01E02.1080p.mkv", ((1, 2),)),
+        (4, "Akka.S01E03.1080p.mkv", ((1, 3),)),
+    ]
+    ep2 = match_episode_file(entries, 1, 2)
+    assert ep2 is not None
+    assert ep2.file_idx == 2
+    assert ep2.size == 397_000_000
+
+    html = """
+    <article class="ipsComment">
+      <div class="ipsType_normal">
+        <h1>Akka (2026) S01 EP (01-03) 1080p</h1>
+        <a href="applications/core/interface/file/attachment.php?id=991&key=abc">Pack.torrent</a>
+        <a href="magnet:?xt=urn:btih:1111222233334444555566667777888899990000">MAGNET</a>
+      </div>
+    </article>
+    """
+    detail = parse_detail_page_html(html, url="https://www.1tamilmv.money/index.php?/forums/topic/1-akka/")
+    assert detail.torrent_urls == [
+        "https://www.1tamilmv.money/applications/core/interface/file/attachment.php?id=991&key=abc"
+    ]

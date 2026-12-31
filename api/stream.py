@@ -13,6 +13,7 @@ from database.series import SeriesRepository
 from database.streams import StreamRepository
 from models.stream import RESOLUTION_DISPLAY_LABELS, Codec, MediaType, Stream
 from utils.helpers import (
+    format_byte_size,
     parse_magnet_infohash,
     parse_magnet_size,
     parse_magnet_trackers,
@@ -59,7 +60,11 @@ def _stream_to_stremio(stream: Stream, display_title: str) -> dict[str, Any]:
     """Convert internal Stream record to clean Option-1 Stremio stream response object."""
     res_label = RESOLUTION_DISPLAY_LABELS.get(stream.resolution.value, stream.resolution.value)
     info_hash = parse_magnet_infohash(stream.magnet)
-    size_label = parse_magnet_size(stream.magnet)
+    size_label = (
+        format_byte_size(stream.file_size)
+        if getattr(stream, "file_size", 0) > 0
+        else parse_magnet_size(stream.magnet)
+    )
     res_line = (
         f"📺 {stream.resolution.value} ({stream.codec.value}) - 💾 {size_label}"
         if size_label
@@ -79,13 +84,21 @@ def _stream_to_stremio(stream: Stream, display_title: str) -> dict[str, Any]:
     if footer_parts:
         title_lines.append(" ".join(footer_parts))
 
+    behavior_hints: dict[str, Any] = {
+        "bingeGroup": f"telugu-{stream.resolution.value}-{stream.codec.value}"
+    }
+    if getattr(stream, "file_name", None):
+        behavior_hints["filename"] = stream.file_name
+
     payload: dict[str, Any] = {
         "name": f"TeluguCatalog\n{res_label}",
         "title": "\n".join(title_lines),
-        "behaviorHints": {"bingeGroup": f"telugu-{stream.resolution.value}-{stream.codec.value}"},
+        "behaviorHints": behavior_hints,
     }
     if info_hash:
         payload["infoHash"] = info_hash
+        if getattr(stream, "file_idx", None) is not None:
+            payload["fileIdx"] = stream.file_idx
         sources = parse_magnet_trackers(stream.magnet)
         sources.append(f"dht:{info_hash}")
         payload["sources"] = sources

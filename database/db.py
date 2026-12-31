@@ -72,6 +72,9 @@ CREATE TABLE IF NOT EXISTS episodes (
     season INTEGER NOT NULL,
     episode INTEGER NOT NULL,
     title TEXT NOT NULL,
+    thumbnail_url TEXT,
+    overview TEXT,
+    air_date TEXT,
     created_at TEXT NOT NULL,
     FOREIGN KEY (series_id) REFERENCES series(id) ON DELETE CASCADE,
     UNIQUE (series_id, season, episode)
@@ -89,6 +92,9 @@ CREATE TABLE IF NOT EXISTS streams (
     source_priority INTEGER DEFAULT 1,
     seeders INTEGER DEFAULT 0,
     leechers INTEGER DEFAULT 0,
+    file_idx INTEGER,
+    file_name TEXT,
+    file_size INTEGER DEFAULT 0,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL,
     UNIQUE (media_type, media_id, magnet)
@@ -130,6 +136,15 @@ _STREAM_MIGRATION_COLUMNS: tuple[tuple[str, str], ...] = (
     ("source_priority", "INTEGER DEFAULT 1"),
     ("seeders", "INTEGER DEFAULT 0"),
     ("leechers", "INTEGER DEFAULT 0"),
+    ("file_idx", "INTEGER"),
+    ("file_name", "TEXT"),
+    ("file_size", "INTEGER DEFAULT 0"),
+)
+
+_EPISODE_MIGRATION_COLUMNS: tuple[tuple[str, str], ...] = (
+    ("thumbnail_url", "TEXT"),
+    ("overview", "TEXT"),
+    ("air_date", "TEXT"),
 )
 
 
@@ -175,6 +190,13 @@ class DatabaseManager:
             for col_name, col_type in _STREAM_MIGRATION_COLUMNS:
                 if col_name not in stream_cols:
                     conn.execute(f"ALTER TABLE streams ADD COLUMN {col_name} {col_type}")
+            ep_cols = {
+                row["name"]
+                for row in conn.execute("PRAGMA table_info(episodes)").fetchall()
+            }
+            for col_name, col_type in _EPISODE_MIGRATION_COLUMNS:
+                if col_name not in ep_cols:
+                    conn.execute(f"ALTER TABLE episodes ADD COLUMN {col_name} {col_type}")
 
             self._migrate_unique_director_constraint(conn)
             self._migrate_streams_unique_magnet(conn)

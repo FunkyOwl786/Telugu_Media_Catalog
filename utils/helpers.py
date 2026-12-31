@@ -106,6 +106,17 @@ def parse_magnet_dn(magnet_uri: str) -> str:
     return unquote(dn_values[0])
 
 
+def format_byte_size(total_bytes: int) -> str | None:
+    """Format a positive byte count into human-readable MB or GB text."""
+    if total_bytes <= 0:
+        return None
+    gb = total_bytes / (1024**3)
+    if gb >= 1.0:
+        return f"{gb:.1f} GB"
+    mb = total_bytes / (1024**2)
+    return f"{mb:.0f} MB"
+
+
 def parse_magnet_size(magnet_uri: str) -> str | None:
     """Extract human-readable file size from magnet 'xl' parameter when available."""
     parsed = urlparse(magnet_uri)
@@ -116,13 +127,7 @@ def parse_magnet_size(magnet_uri: str) -> str | None:
         total_bytes = int(xl_values[0])
     except ValueError:
         return None
-    if total_bytes <= 0:
-        return None
-    gb = total_bytes / (1024**3)
-    if gb >= 1.0:
-        return f"{gb:.1f} GB"
-    mb = total_bytes / (1024**2)
-    return f"{mb:.0f} MB"
+    return format_byte_size(total_bytes)
 
 
 def parse_magnet_infohash(magnet_uri: str) -> str | None:

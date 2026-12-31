@@ -30,6 +30,13 @@ def _row_to_stream(row: sqlite3.Row) -> Stream:
         source_priority=row["source_priority"] if row["source_priority"] is not None else 1,
         seeders=row["seeders"] if row["seeders"] is not None else 0,
         leechers=row["leechers"] if row["leechers"] is not None else 0,
+        file_idx=row["file_idx"] if "file_idx" in row.keys() else None,
+        file_name=row["file_name"] if "file_name" in row.keys() else None,
+        file_size=(
+            row["file_size"]
+            if ("file_size" in row.keys() and row["file_size"] is not None)
+            else 0
+        ),
         created_at=datetime.fromisoformat(row["created_at"]),
         updated_at=datetime.fromisoformat(row["updated_at"]),
     )
@@ -201,6 +208,9 @@ class StreamRepository:
                         source_priority = ?,
                         seeders = ?,
                         leechers = ?,
+                        file_idx = COALESCE(?, file_idx),
+                        file_name = COALESCE(?, file_name),
+                        file_size = CASE WHEN ? > 0 THEN ? ELSE file_size END,
                         updated_at = ?
                     WHERE id = ?
                     """,
@@ -212,6 +222,10 @@ class StreamRepository:
                         payload.source_priority,
                         payload.seeders,
                         payload.leechers,
+                        payload.file_idx,
+                        payload.file_name,
+                        payload.file_size,
+                        payload.file_size,
                         now,
                         existing["id"],
                     ),
@@ -226,9 +240,10 @@ class StreamRepository:
                 """
                 INSERT INTO streams (
                     media_type, media_id, resolution, codec, magnet, source_url,
-                    source_name, source_priority, seeders, leechers, created_at, updated_at
+                    source_name, source_priority, seeders, leechers,
+                    file_idx, file_name, file_size, created_at, updated_at
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     payload.media_type.value,
@@ -241,6 +256,9 @@ class StreamRepository:
                     payload.source_priority,
                     payload.seeders,
                     payload.leechers,
+                    payload.file_idx,
+                    payload.file_name,
+                    payload.file_size,
                     now,
                     now,
                 ),
@@ -250,3 +268,26 @@ class StreamRepository:
             ).fetchone()
             assert new_row is not None
             return _row_to_stream(new_row)
+
+    def update_file_mapping(
+        self,
+        stream_id: int,
+        *,
+        file_idx: int | None,
+        file_name: str | None,
+        file_size: int = 0,
+    ) -> None:
+        """Persist resolved torrent file index, filename, and byte size on a stored stream."""
+        now = utc_now_iso()
+        with self.db.connection() as conn:
+            conn.execute(
+                """
+                UPDATE streams
+                SET file_idx = ?,
+                    file_name = ?,
+                    file_size = CASE WHEN ? > 0 THEN ? ELSE file_size END,
+                    updated_at = ?
+                WHERE id = ?
+                """,
+                (file_idx, file_name, file_size, file_size, now, stream_id),
+            )

@@ -63,6 +63,9 @@ CREATE TABLE IF NOT EXISTS episodes (
     season INTEGER NOT NULL,
     episode INTEGER NOT NULL,
     title TEXT NOT NULL,
+    thumbnail_url TEXT,
+    overview TEXT,
+    air_date TEXT,
     created_at TEXT NOT NULL,
     FOREIGN KEY (series_id) REFERENCES series(id) ON DELETE CASCADE,
     UNIQUE (series_id, season, episode)
@@ -80,6 +83,9 @@ CREATE TABLE IF NOT EXISTS streams (
     source_priority INTEGER DEFAULT 1,
     seeders INTEGER DEFAULT 0,
     leechers INTEGER DEFAULT 0,
+    file_idx INTEGER,
+    file_name TEXT,
+    file_size INTEGER DEFAULT 0,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL,
     UNIQUE (media_type, media_id, magnet)

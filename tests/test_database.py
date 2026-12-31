@@ -280,3 +280,54 @@ def test_stream_keep_all_versions_stores_multiple_1080p_and_720p(tmp_path: Path)
     stored = streams.list_for_media(MediaType.MOVIE, 1)
     assert len(stored) == 2
     assert [(s.codec, s.seeders) for s in stored] == [(Codec.X265, 150), (Codec.X264, 80)]
+
+
+def test_episode_enrichment_and_stream_file_mapping(tmp_path: Path) -> None:
+    db = DatabaseManager(tmp_path / "ep_map.db")
+    series_repo = SeriesRepository(db)
+    ep_repo = EpisodeRepository(db)
+    stream_repo = StreamRepository(db)
+
+    series, _ = series_repo.upsert(
+        SeriesCreate(title="Test Series", year=2026, status=MediaStatus.RELEASED)
+    )
+    ep, _ = ep_repo.upsert(
+        EpisodeCreate(series_id=series.id, season=1, episode=2, title="Test Series S01E02")
+    )
+    ep_repo.update_enrichment(
+        ep.id,
+        title="Second Chapter",
+        thumbnail_url="https://image.tmdb.org/t/p/w500/ep2.jpg",
+        overview="Chapter two plot.",
+        air_date="2026-07-01",
+    )
+    refreshed_ep = ep_repo.get_by_series_season_episode(series.id, 1, 2)
+    assert refreshed_ep is not None
+    assert refreshed_ep.title == "Second Chapter"
+    assert refreshed_ep.thumbnail_url == "https://image.tmdb.org/t/p/w500/ep2.jpg"
+    assert refreshed_ep.overview == "Chapter two plot."
+    assert refreshed_ep.air_date == "2026-07-01"
+
+    st = stream_repo.upsert(
+        StreamCreate(
+            media_type=MediaType.EPISODE,
+            media_id=ep.id,
+            resolution=Resolution.FHD_1080P,
+            codec=Codec.X264,
+            magnet="magnet:?xt=urn:btih:cccc",
+            source_url="https://example.com/topic/99",
+            source_name="tamilmv",
+        ),
+        keep_all_versions=True,
+    )
+    assert st.file_idx is None
+    stream_repo.update_file_mapping(
+        st.id,
+        file_idx=2,
+        file_name="Test.Series.S01E02.1080p.mkv",
+        file_size=412_000_000,
+    )
+    mapped = stream_repo.list_for_media(MediaType.EPISODE, ep.id)[0]
+    assert mapped.file_idx == 2
+    assert mapped.file_name == "Test.Series.S01E02.1080p.mkv"
+    assert mapped.file_size == 412_000_000

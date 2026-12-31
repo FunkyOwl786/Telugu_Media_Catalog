@@ -17,6 +17,9 @@ def _row_to_episode(row: sqlite3.Row) -> Episode:
         season=row["season"],
         episode=row["episode"],
         title=row["title"],
+        thumbnail_url=row["thumbnail_url"] if "thumbnail_url" in row.keys() else None,
+        overview=row["overview"] if "overview" in row.keys() else None,
+        air_date=row["air_date"] if "air_date" in row.keys() else None,
         created_at=datetime.fromisoformat(row["created_at"]),
     )
 
@@ -54,6 +57,29 @@ class EpisodeRepository:
             ).fetchall()
             return [_row_to_episode(row) for row in rows]
 
+    def update_enrichment(
+        self,
+        episode_id: int,
+        *,
+        title: str | None = None,
+        thumbnail_url: str | None = None,
+        overview: str | None = None,
+        air_date: str | None = None,
+    ) -> None:
+        """Update TMDB episode title, thumbnail, overview, and air date."""
+        with self.db.connection() as conn:
+            conn.execute(
+                """
+                UPDATE episodes
+                SET title = COALESCE(?, title),
+                    thumbnail_url = COALESCE(?, thumbnail_url),
+                    overview = COALESCE(?, overview),
+                    air_date = COALESCE(?, air_date)
+                WHERE id = ?
+                """,
+                (title, thumbnail_url, overview, air_date, episode_id),
+            )
+
     def upsert(self, payload: EpisodeCreate) -> tuple[Episode, bool]:
         """Append a new episode to an existing series if not already stored.
 
@@ -63,16 +89,42 @@ class EpisodeRepository:
             payload.series_id, payload.season, payload.episode
         )
         if existing is not None:
+            if any(
+                v is not None
+                for v in (payload.thumbnail_url, payload.overview, payload.air_date)
+            ):
+                self.update_enrichment(
+                    existing.id,
+                    title=payload.title if payload.title else None,
+                    thumbnail_url=payload.thumbnail_url,
+                    overview=payload.overview,
+                    air_date=payload.air_date,
+                )
+                refreshed = self.get_by_series_season_episode(
+                    payload.series_id, payload.season, payload.episode
+                )
+                return refreshed or existing, False
             return existing, False
 
         now = utc_now_iso()
         with self.db.connection() as conn:
             cursor = conn.execute(
                 """
-                INSERT INTO episodes (series_id, season, episode, title, created_at)
-                VALUES (?, ?, ?, ?, ?)
+                INSERT INTO episodes (
+                    series_id, season, episode, title, thumbnail_url, overview, air_date, created_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
                 """,
-                (payload.series_id, payload.season, payload.episode, payload.title, now),
+                (
+                    payload.series_id,
+                    payload.season,
+                    payload.episode,
+                    payload.title,
+                    payload.thumbnail_url,
+                    payload.overview,
+                    payload.air_date,
+                    now,
+                ),
             )
             ep_id = int(cursor.lastrowid)
         with self.db.connection() as conn:

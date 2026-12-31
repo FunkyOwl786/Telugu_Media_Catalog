@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor, as_completed
 import signal
 import sys
 import time
@@ -28,17 +29,26 @@ from models.series import SeriesCreate
 from models.stream import MediaType, StreamCreate
 from reports.dashboard import CatalogView, ScanReport, render_dashboard
 from scraper.classifiers import contains_telugu
-from scraper.detail_page import RawMagnetLink
+from scraper.detail_page import RawMagnetLink, parse_detail_page_html
 from scraper.magnet_extractor import SelectedMagnet, select_magnets
 from scraper.parser import parse_release_title
 from scraper.sources import BaseSource, SourceItem, build_sources
 from utils.helpers import (
     append_unresolved_entry,
     create_http_session,
+    parse_magnet_infohash,
+    read_json_file,
     utc_now_iso,
     write_json_file,
 )
 from utils.logger import get_logger, setup_logging
+from utils.torrent_files import (
+    TorrentFileEntry,
+    deserialize_torrent_entries,
+    match_episode_file,
+    resolve_series_files_for_magnets,
+    serialize_torrent_entries,
+)
 from utils.torrent_health import check_magnet_health
 
 _NON_TELUGU_LANG_TOKENS = ("tamil", "hindi", "malayalam", "kannada", "english")
@@ -265,7 +275,14 @@ class CatalogPipeline:
         if parsed.media_type == MediaType.MOVIE:
             self._store_movie(parsed, enriched, item, selected_magnets, report)
         else:
-            self._store_series(parsed, enriched, item, selected_magnets, report)
+            self._store_series(
+                parsed,
+                enriched,
+                item,
+                selected_magnets,
+                report,
+                torrent_urls=detail.torrent_urls,
+            )
 
         self.db.mark_topic_processed(
             topic_id=item.scoped_topic_id,
@@ -338,6 +355,25 @@ class CatalogPipeline:
             )
         report.movies_updated.append(movie.id)
 
+    def _fetch_tmdb_episode_map(
+        self,
+        tmdb_id: int | None,
+        seasons: set[int],
+    ) -> dict[tuple[int, int], dict[str, str | None]]:
+        """Fetch TMDB season episode details keyed by (season, episode)."""
+        if not tmdb_id or not self.tmdb.enabled or not seasons:
+            return {}
+        episode_map: dict[tuple[int, int], dict[str, str | None]] = {}
+        for season in sorted(seasons):
+            try:
+                season_eps = self.tmdb.fetch_season_episodes(tmdb_id, season)
+            except Exception as exc:
+                self.logger.debug("TMDB season lookup error (tv=%s s=%s): %s", tmdb_id, season, exc)
+                continue
+            for ep_num, meta in season_eps.items():
+                episode_map[(season, ep_num)] = meta
+        return episode_map
+
     def _store_series(
         self,
         parsed: Any,
@@ -345,8 +381,10 @@ class CatalogPipeline:
         item: SourceItem,
         selected_magnets: list[SelectedMagnet],
         report: ScanReport,
+        *,
+        torrent_urls: list[str] | None = None,
     ) -> None:
-        """Persist series, append episodes incrementally, and store episode streams."""
+        """Persist series, append episodes incrementally, and store episode streams with fileIdx."""
         series, _ = self.series.upsert(
             SeriesCreate(
                 title=parsed.title,
@@ -373,18 +411,47 @@ class CatalogPipeline:
             self.logger.info("Skipping PRE streams for %s; FHD release already exists.", series.title)
             return
 
+        resolved_files: dict[str, list[TorrentFileEntry]] = {}
+        if selected_magnets:
+            try:
+                resolved_files = resolve_series_files_for_magnets(
+                    magnets=[m.magnet for m in selected_magnets],
+                    source_url=item.url,
+                    torrent_urls=list(torrent_urls or ()),
+                    session=self.session,
+                    timeout=self.settings.request_timeout,
+                    enable_bep9_fallback=True,
+                    cache_file=self.settings.cache_file,
+                )
+            except Exception as exc:
+                self.logger.debug("Series torrent file resolution failed for %s: %s", series.title, exc)
+
         all_ep_tuples = set(parsed.episodes)
         for mag in selected_magnets:
             all_ep_tuples.update(mag.episodes)
+        if not all_ep_tuples:
+            for entries in resolved_files.values():
+                for entry in entries:
+                    all_ep_tuples.update(entry.episodes)
+
+        tmdb_ep_map = self._fetch_tmdb_episode_map(
+            series.tmdb_id,
+            {season for season, _ in all_ep_tuples},
+        )
 
         episode_records: dict[tuple[int, int], Episode] = {}
         for season, ep_num in sorted(all_ep_tuples):
+            ep_meta = tmdb_ep_map.get((season, ep_num), {})
+            ep_title = ep_meta.get("title") or f"{series.title} S{season:02d}E{ep_num:02d}"
             ep_record, _ = self.episodes.upsert(
                 EpisodeCreate(
                     series_id=series.id,
                     season=season,
                     episode=ep_num,
-                    title=f"{series.title} S{season:02d}E{ep_num:02d}",
+                    title=ep_title,
+                    thumbnail_url=ep_meta.get("thumbnail_url"),
+                    overview=ep_meta.get("overview"),
+                    air_date=ep_meta.get("air_date"),
                 )
             )
             episode_records[(season, ep_num)] = ep_record
@@ -392,10 +459,20 @@ class CatalogPipeline:
         for mag in selected_magnets:
             seeders, leechers = self._measure_health(mag.magnet)
             targets = list(mag.episodes) if mag.episodes else sorted(all_ep_tuples)
+            info_hash = parse_magnet_infohash(mag.magnet) or ""
+            torrent_entries = resolved_files.get(info_hash, [])
             for ep_key in targets:
                 ep_record = episode_records.get(ep_key)
                 if ep_record is None:
                     continue
+                matched_file = (
+                    match_episode_file(torrent_entries, ep_key[0], ep_key[1])
+                    if torrent_entries
+                    else None
+                )
+                if matched_file is None and len(torrent_entries) == 1 and len(targets) == 1:
+                    matched_file = torrent_entries[0]
+
                 self.streams.upsert(
                     StreamCreate(
                         media_type=MediaType.EPISODE,
@@ -408,11 +485,187 @@ class CatalogPipeline:
                         source_priority=item.source_priority,
                         seeders=seeders,
                         leechers=leechers,
+                        file_idx=matched_file.file_idx if matched_file else None,
+                        file_name=matched_file.name if matched_file else None,
+                        file_size=matched_file.size if matched_file else 0,
                     ),
                     priority_mode=self.settings.stream_priority_mode,
                     keep_all_versions=(self.settings.addon_max_streams == 0),
                 )
         report.series_updated.append(series.id)
+
+    def _backfill_series_details(self, *, only_missing: bool = True) -> tuple[int, int]:
+        """Backfill per-episode TMDB metadata/thumbnails and torrent fileIdx mappings."""
+        episodes_updated = 0
+        streams_mapped = 0
+
+        cache_payload = read_json_file(
+            self.settings.cache_file,
+            default={"tmdb": {}, "tvdb": {}, "tmdb_details": {}, "tmdb_seasons": {}, "torrent_files": {}},
+        )
+        tf_cache: dict[str, Any] = cache_payload.setdefault("torrent_files", {})
+        missed_hashes: set[str] = set(cache_payload.get("torrent_files_missed") or [])
+        cache_dirty = False
+
+        # Pass 1: TMDB episode metadata/thumbnails + collect unresolved streams.
+        pending_by_source: dict[str, list[tuple[Episode, Any]]] = {}
+        hash_episode_counts: dict[str, int] = {}
+
+        for series in self.series.list_all():
+            episodes = self.episodes.list_by_series(series.id)
+            if not episodes:
+                continue
+
+            if series.tmdb_id and self.tmdb.enabled:
+                seasons_needed = {
+                    ep.season
+                    for ep in episodes
+                    if not only_missing or not ep.thumbnail_url
+                }
+                if seasons_needed:
+                    tmdb_ep_map = self._fetch_tmdb_episode_map(series.tmdb_id, seasons_needed)
+                    for ep in episodes:
+                        meta = tmdb_ep_map.get((ep.season, ep.episode))
+                        if not meta:
+                            continue
+                        if (
+                            only_missing
+                            and ep.thumbnail_url
+                            and ep.overview
+                            and ep.air_date
+                        ):
+                            continue
+                        self.episodes.update_enrichment(
+                            ep.id,
+                            title=meta.get("title"),
+                            thumbnail_url=meta.get("thumbnail_url"),
+                            overview=meta.get("overview"),
+                            air_date=meta.get("air_date"),
+                        )
+                        episodes_updated += 1
+
+            for ep in episodes:
+                ep_streams = self.streams.list_for_media(MediaType.EPISODE, ep.id)
+                for st in ep_streams:
+                    ih = parse_magnet_infohash(st.magnet) or ""
+                    if ih:
+                        hash_episode_counts[ih] = hash_episode_counts.get(ih, 0) + 1
+                    if st.file_idx is not None and only_missing:
+                        continue
+                    cached_entries = tf_cache.get(ih) if ih else None
+                    if isinstance(cached_entries, list) and cached_entries:
+                        entries = deserialize_torrent_entries(cached_entries)
+                        matched = match_episode_file(entries, ep.season, ep.episode)
+                        if matched is None and len(entries) == 1:
+                            matched = entries[0]
+                        if matched is not None:
+                            self.streams.update_file_mapping(
+                                st.id,
+                                file_idx=matched.file_idx,
+                                file_name=matched.name,
+                                file_size=matched.size,
+                            )
+                            streams_mapped += 1
+                            continue
+                    if only_missing and ih and ih in missed_hashes:
+                        continue
+                    src_key = (st.source_url or "").strip()
+                    pending_by_source.setdefault(src_key, []).append((ep, st))
+
+        # Pass 2: Concurrently fetch topic .torrent attachments & BEP-9 for remaining sources.
+        def _resolve_source_group(
+            source_url: str,
+            unique_magnets: list[str],
+            needs_bep9: bool,
+        ) -> dict[str, list[TorrentFileEntry]]:
+            torrent_urls: list[str] = []
+            if source_url.startswith("http"):
+                try:
+                    resp = self.session.get(
+                        source_url,
+                        timeout=min(self.settings.request_timeout, 8),
+                    )
+                    if resp.ok:
+                        torrent_urls = parse_detail_page_html(resp.text, url=source_url).torrent_urls
+                except Exception as exc:
+                    self.logger.debug("Backfill detail fetch failed (%s): %s", source_url, exc)
+            return resolve_series_files_for_magnets(
+                magnets=unique_magnets,
+                source_url=source_url,
+                torrent_urls=torrent_urls,
+                session=self.session,
+                timeout=min(self.settings.request_timeout, 8),
+                enable_bep9_fallback=needs_bep9,
+                cache_file=None,
+            )
+
+        if pending_by_source:
+            source_jobs: list[tuple[str, list[str], bool]] = []
+            for source_url, pairs in pending_by_source.items():
+                unique_magnets = list(dict.fromkeys(st.magnet for _, st in pairs))
+                needs_bep9 = any(
+                    hash_episode_counts.get(parse_magnet_infohash(m) or "", 0) > 1
+                    for m in unique_magnets
+                ) or not only_missing
+                source_jobs.append((source_url, unique_magnets, needs_bep9))
+
+            resolved_by_source: dict[str, dict[str, list[TorrentFileEntry]]] = {}
+            with ThreadPoolExecutor(max_workers=min(6, len(source_jobs))) as pool:
+                future_map = {
+                    pool.submit(_resolve_source_group, src_url, mags, bep9): (src_url, mags, bep9)
+                    for src_url, mags, bep9 in source_jobs
+                }
+                for fut in as_completed(future_map):
+                    src_url, mags, bep9 = future_map[fut]
+                    try:
+                        resolved_files = fut.result()
+                    except Exception as exc:
+                        self.logger.debug("Backfill source resolve failed (%s): %s", src_url, exc)
+                        continue
+                    resolved_by_source[src_url] = resolved_files
+                    for ih, entries in resolved_files.items():
+                        if entries:
+                            tf_cache[ih] = serialize_torrent_entries(entries)
+                            cache_dirty = True
+                    for m in mags:
+                        ih = parse_magnet_infohash(m) or ""
+                        if ih and ih not in resolved_files and bep9:
+                            missed_hashes.add(ih)
+                            cache_dirty = True
+
+            for source_url, pairs in pending_by_source.items():
+                resolved_files = resolved_by_source.get(source_url, {})
+                if not resolved_files:
+                    continue
+                for ep, st in pairs:
+                    ih = parse_magnet_infohash(st.magnet) or ""
+                    entries = resolved_files.get(ih, [])
+                    if not entries:
+                        continue
+                    matched = match_episode_file(entries, ep.season, ep.episode)
+                    if matched is None and len(entries) == 1 and hash_episode_counts.get(ih, 0) <= 1:
+                        matched = entries[0]
+                    if matched is None:
+                        continue
+                    self.streams.update_file_mapping(
+                        st.id,
+                        file_idx=matched.file_idx,
+                        file_name=matched.name,
+                        file_size=matched.size,
+                    )
+                    streams_mapped += 1
+
+        if cache_dirty:
+            latest_cache = read_json_file(
+                self.settings.cache_file,
+                default={"tmdb": {}, "tvdb": {}, "tmdb_details": {}, "tmdb_seasons": {}, "torrent_files": {}},
+            )
+            merged_tf = latest_cache.setdefault("torrent_files", {})
+            merged_tf.update(tf_cache)
+            latest_cache["torrent_files_missed"] = sorted(missed_hashes)
+            write_json_file(self.settings.cache_file, latest_cache)
+
+        return episodes_updated, streams_mapped
 
     def enrich_catalog(self) -> tuple[int, int]:
         """Backfill TMDB ratings, TVDB scores, and weekly trending ranks for existing items."""
@@ -478,11 +731,14 @@ class CatalogPipeline:
             )
             series_enriched += 1
 
+        ep_updated, streams_mapped = self._backfill_series_details(only_missing=False)
         self.refresh_trending()
         self.logger.info(
-            "Enrichment complete | movies=%d series=%d",
+            "Enrichment complete | movies=%d series=%d episodes=%d streams_mapped=%d",
             movies_enriched,
             series_enriched,
+            ep_updated,
+            streams_mapped,
         )
         return movies_enriched, series_enriched
 
@@ -590,6 +846,7 @@ class CatalogPipeline:
 
         self.movies.remove_superseded_pre_releases()
         self.series.remove_superseded_pre_releases()
+        self._backfill_series_details(only_missing=True)
 
         if self.tmdb.enabled:
             self.refresh_trending()

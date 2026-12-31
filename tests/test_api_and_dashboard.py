@@ -693,3 +693,139 @@ def test_showcases_all_1080p_and_720p_versions_on_screen(tmp_path: Path) -> None
         assert "movierulz" not in item["title"]
         assert "tamilmv" not in item["title"]
         assert ".mkv" not in item["title"]
+
+
+def test_series_meta_episode_thumbnails_and_stream_file_idx(tmp_path: Path) -> None:
+    db_path = tmp_path / "series_fix.db"
+    db = DatabaseManager(db_path)
+    series_repo = SeriesRepository(db)
+    ep_repo = EpisodeRepository(db)
+    stream_repo = StreamRepository(db)
+
+    series, _ = series_repo.upsert(
+        SeriesCreate(
+            title="Akka",
+            year=2026,
+            status=MediaStatus.RELEASED,
+            tmdb_id=259099,
+            poster_url="https://image.tmdb.org/t/p/w500/akka_poster.jpg",
+        )
+    )
+    ep1, _ = ep_repo.upsert(
+        EpisodeCreate(
+            series_id=series.id,
+            season=1,
+            episode=1,
+            title="Arrival",
+            thumbnail_url="https://image.tmdb.org/t/p/w500/still_ep1.jpg",
+            overview="First episode overview.",
+            air_date="2026-06-12",
+        )
+    )
+    ep2, _ = ep_repo.upsert(
+        EpisodeCreate(
+            series_id=series.id,
+            season=1,
+            episode=2,
+            title="Reckoning",
+            thumbnail_url="https://image.tmdb.org/t/p/w500/still_ep2.jpg",
+            overview="Second episode overview.",
+            air_date="2026-06-12",
+        )
+    )
+
+    pack_magnet = (
+        "magnet:?xt=urn:btih:abababababababababababababababababababab"
+        "&dn=Akka.2026.S01.1080p.NF.WEB-DL.mkv&xl=3221225472"
+    )
+    stream_repo.upsert(
+        StreamCreate(
+            media_type=MediaType.EPISODE,
+            media_id=ep1.id,
+            resolution=Resolution.FHD_1080P,
+            codec=Codec.X264,
+            magnet=pack_magnet,
+            source_url="https://example.com/topic/1",
+            source_name="tamilmv",
+            seeders=120,
+            file_idx=0,
+            file_name="Akka.S01E01.1080p.mkv",
+            file_size=450 * 1024 * 1024,
+        ),
+        keep_all_versions=True,
+    )
+    stream_repo.upsert(
+        StreamCreate(
+            media_type=MediaType.EPISODE,
+            media_id=ep2.id,
+            resolution=Resolution.FHD_1080P,
+            codec=Codec.X264,
+            magnet=pack_magnet,
+            source_url="https://example.com/topic/1",
+            source_name="tamilmv",
+            seeders=120,
+            file_idx=2,
+            file_name="Akka.S01E02.1080p.mkv",
+            file_size=397 * 1024 * 1024,
+        ),
+        keep_all_versions=True,
+    )
+
+    settings = Settings(db_path=db_path, log_dir=tmp_path / "logs", addon_max_streams=0)
+    client = TestClient(create_app(settings))
+
+    meta_resp = client.get(f"/meta/series/{series.catalog_id}.json")
+    assert meta_resp.status_code == 200
+    videos = meta_resp.json()["meta"]["videos"]
+    assert len(videos) == 2
+    assert videos[0]["thumbnail"] == "https://image.tmdb.org/t/p/w500/still_ep1.jpg"
+    assert videos[1]["thumbnail"] == "https://image.tmdb.org/t/p/w500/still_ep2.jpg"
+    assert videos[0]["thumbnail"] != videos[1]["thumbnail"]
+    assert videos[1]["overview"] == "Second episode overview."
+    assert videos[1]["released"] == "2026-06-12T00:00:00Z"
+
+    st_resp = client.get(f"/stream/series/{series.catalog_id}:1:2.json")
+    assert st_resp.status_code == 200
+    st_items = st_resp.json()["streams"]
+    assert len(st_items) == 1
+    assert st_items[0]["fileIdx"] == 2
+    assert st_items[0]["behaviorHints"]["filename"] == "Akka.S01E02.1080p.mkv"
+    assert "397 MB" in st_items[0]["title"]
+
+
+def test_tmdb_fetch_season_episodes_caches_stills(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setenv("TMDB_API_KEY", "tmdb-env-key")
+    cache_file = tmp_path / "cache.json"
+    mock_session = MagicMock()
+    season_resp = MagicMock()
+    season_resp.json.return_value = {
+        "episodes": [
+            {
+                "episode_number": 1,
+                "name": "Pilot",
+                "still_path": "/still1.jpg",
+                "overview": "Ep 1 desc",
+                "air_date": "2026-05-01",
+            },
+            {
+                "episode_number": 2,
+                "name": "Twist",
+                "still_path": "/still2.jpg",
+                "overview": "Ep 2 desc",
+                "air_date": "2026-05-08",
+            },
+        ]
+    }
+    mock_session.get.return_value = season_resp
+
+    tmdb = TmdbClient(cache_file=cache_file, session=mock_session)
+    eps = tmdb.fetch_season_episodes(12345, 1)
+    assert eps[1]["thumbnail_url"] == "https://image.tmdb.org/t/p/w500/still1.jpg"
+    assert eps[2]["thumbnail_url"] == "https://image.tmdb.org/t/p/w500/still2.jpg"
+    assert eps[2]["title"] == "Twist"
+    assert eps[2]["air_date"] == "2026-05-08"
+
+    # Second call reads from cache without extra HTTP GET.
+    eps_cached = tmdb.fetch_season_episodes(12345, 1)
+    assert eps_cached == eps
+    assert mock_session.get.call_count == 1

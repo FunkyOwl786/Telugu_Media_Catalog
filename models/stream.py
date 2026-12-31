@@ -58,6 +58,9 @@ class StreamCreate(BaseModel):
     source_priority: int = Field(default=1, ge=1)
     seeders: int = Field(default=0, ge=0)
     leechers: int = Field(default=0, ge=0)
+    file_idx: int | None = Field(default=None, ge=0)
+    file_name: str | None = None
+    file_size: int = Field(default=0, ge=0)
 
     @field_validator("magnet")
     @classmethod

@@ -239,6 +239,61 @@ class TmdbClient:
         write_json_file(self.cache_file, cache)
         return detail_payload
 
+    def fetch_season_episodes(
+        self,
+        tmdb_id: int,
+        season: int,
+    ) -> dict[int, dict[str, str | None]]:
+        """Fetch per-episode title, still thumbnail, overview, and air_date for a TMDB season."""
+        if not self.enabled or tmdb_id <= 0 or season < 0:
+            return {}
+
+        cache = read_json_file(
+            self.cache_file,
+            default={"tmdb": {}, "tvdb": {}, "tmdb_details": {}, "tmdb_seasons": {}},
+        )
+        seasons_cache = cache.setdefault("tmdb_seasons", {})
+        season_key = f"{tmdb_id}:{season}"
+        if season_key in seasons_cache:
+            cached = seasons_cache[season_key]
+            if isinstance(cached, dict):
+                return {int(k): v for k, v in cached.items() if isinstance(v, dict)}
+            return {}
+
+        req_params, req_headers = self._auth_kwargs({})
+        try:
+            resp = self.session.get(
+                f"{TMDB_API_BASE}/tv/{tmdb_id}/season/{season}",
+                params=req_params,
+                headers=req_headers,
+                timeout=self.timeout,
+            )
+            resp.raise_for_status()
+            data = resp.json()
+        except Exception as exc:
+            logger.debug("TMDB season lookup failed for tv/%s/season/%s: %s", tmdb_id, season, exc)
+            return {}
+
+        episodes_map: dict[int, dict[str, str | None]] = {}
+        for item in data.get("episodes") or []:
+            ep_num = item.get("episode_number")
+            if not isinstance(ep_num, int) or ep_num <= 0:
+                continue
+            still_path = item.get("still_path")
+            ep_name = str(item.get("name") or "").strip() or None
+            overview = str(item.get("overview") or "").strip() or None
+            air_date = str(item.get("air_date") or "").strip() or None
+            episodes_map[ep_num] = {
+                "title": ep_name,
+                "thumbnail_url": f"{TMDB_POSTER_BASE}{still_path}" if still_path else None,
+                "overview": overview,
+                "air_date": air_date,
+            }
+
+        seasons_cache[season_key] = {str(k): v for k, v in episodes_map.items()}
+        write_json_file(self.cache_file, cache)
+        return episodes_map
+
     def lookup(
         self,
         title: str,
